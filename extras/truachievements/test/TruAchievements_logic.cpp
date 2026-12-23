@@ -1,7 +1,8 @@
-// Offline logic test for TruAchievements (v0.8.31 source; covers v0.8.22-v0.8.31):
-// input block, Title Update text loading, UI/hotkeys/fonts, device hooks,
-// Swan Diver 14/17/18 in-memory f16 un-gate, masked signatures, probe
-// suppression, native awards, combat proxy and climber thresholds.
+// Offline logic test for TruAchievements (v0.8.32 source; covers v0.8.22-v0.8.32):
+// input block, Title Update text loading, UI/hotkeys/fonts/footer prompts,
+// font-atlas UV inset, device hooks, Swan Diver 14/17/18 in-memory f16
+// un-gate, masked signatures, probe suppression, native awards, combat proxy
+// and climber thresholds.
 #include "../src/TruAchievements.cpp"
 
 static int g_fail = 0, g_pass = 0;
@@ -247,6 +248,20 @@ int main(int argc, char** argv) {
                   strstr(sbuf, "ret 0xc") != nullptr &&
                   strstr(sbuf, "if (!InstallInputBlockHook())") != nullptr,
                   "v0.8.31: S3 panel input block hook (0x483db0) present and installed");
+            check(strstr(sbuf, "static bool AnyPadConnected(void)") != nullptr &&
+                  strstr(sbuf, "if ((int)g_lastInputDevice == kInputPad && g_padComboEnabled && AnyPadConnected()) return kInputPad;") != nullptr &&
+                  strstr(sbuf, "case WM_MOUSEMOVE:") == nullptr &&
+                  strstr(sbuf, "padActivity = true;") != nullptr &&
+                  strstr(sbuf, "st.Gamepad.sThumbRX") != nullptr &&
+                  strstr(sbuf, "st.Gamepad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD") != nullptr &&
+                  strstr(sbuf, "if (gameForeground && !AnyPadConnected() && (int)g_lastInputDevice == kInputPad)") != nullptr &&
+                  strstr(sbuf, "overlay: prompt device %s") != nullptr,
+                  "v0.8.32: connected pad prompts, full-axis pad activity, no mouse-move prompt flip, disconnect fallback");
+            check(strstr(sbuf, "float u0 = ((float)g->x + 0.5f) / g_uiFontAtlasW;") != nullptr &&
+                  strstr(sbuf, "float v0 = ((float)g->y + 0.5f) / g_uiFontAtlasH;") != nullptr &&
+                  strstr(sbuf, "float u1 = ((float)(g->x + g->adv) - 0.5f) / g_uiFontAtlasW;") != nullptr &&
+                  strstr(sbuf, "float v1 = ((float)((uint32_t)g->y + (uint32_t)g_uiFontCellH) - 0.5f) / g_uiFontAtlasH;") != nullptr,
+                  "v0.8.32: TRU font glyph quads inset by half a texel to prevent atlas neighbor bleed");
             check(strstr(sbuf, "\"Clear all three bike speedruns\"") != nullptr &&
                   strstr(sbuf, "\"Beat the Refinery speedrun\"") != nullptr &&
                   strstr(sbuf, "\"Beat the second speedrun in Lara's Shadow\"") != nullptr &&
@@ -263,7 +278,7 @@ int main(int argc, char** argv) {
                   "v0.8.27: list clipped and scrollable (wheel via WndProc subclass, keys, pad, scrollbar)");
             check(strstr(sbuf, "static int EffectivePromptDevice(void)") != nullptr &&
                   strstr(sbuf, "EffectivePromptDevice() == kInputPad") != nullptr &&
-                  strstr(sbuf, "if ((int)g_lastInputDevice == kInputPad && g_padComboEnabled) return kInputPad;") != nullptr &&
+                  strstr(sbuf, "if ((int)g_lastInputDevice == kInputPad && g_padComboEnabled && AnyPadConnected()) return kInputPad;") != nullptr &&
                   strstr(sbuf, "ToggleKeyLabel(toggleLabel, sizeof(toggleLabel));") != nullptr &&
                   strstr(sbuf, "DrawKeycap(dl, cx, y, kwToggle, keyH, s, toggleLabel") != nullptr &&
                   strstr(sbuf, "static void NoteInputDevice(int device)") != nullptr,
@@ -1204,18 +1219,30 @@ int main(int argc, char** argv) {
         // Last-used device tracking and prompt selection.
         int oldDev = (int)g_lastInputDevice;
         bool oldPadCombo = g_padComboEnabled;
+        bool oldPadConn[4] = { g_padConnected[0], g_padConnected[1], g_padConnected[2], g_padConnected[3] };
         g_padComboEnabled = true;
+        for (int i = 0; i < 4; ++i) g_padConnected[i] = false;
         NoteInputDevice(kInputPad);
+        check(EffectivePromptDevice() == kInputKeyboard,
+              "v0.8.32: pad prompts need a connected controller");
+        g_padConnected[0] = true;
         check((int)g_lastInputDevice == kInputPad && EffectivePromptDevice() == kInputPad,
-              "v0.8.27: pad activity selects pad footer prompts");
+              "v0.8.27/v0.8.32: pad activity with a connected pad selects pad footer prompts");
         NoteInputDevice(kInputKeyboard);
         check((int)g_lastInputDevice == kInputKeyboard && EffectivePromptDevice() == kInputKeyboard,
               "v0.8.27: keyboard/mouse activity selects keyboard footer prompts");
+        NoteInputDevice(kInputPad);
+        check(EffectivePromptDevice() == kInputPad,
+              "v0.8.32: pad activity switches back to pad footer prompts");
+        g_padConnected[0] = false;
+        check(EffectivePromptDevice() == kInputKeyboard,
+              "v0.8.32: disconnecting the last pad falls back to keyboard prompts");
         NoteInputDevice(kInputPad);
         g_padComboEnabled = false;
         check(EffectivePromptDevice() == kInputKeyboard,
               "v0.8.27: PadCombo=0 suppresses pad prompts (keyboard prompts shown)");
         g_padComboEnabled = oldPadCombo;
+        for (int i = 0; i < 4; ++i) g_padConnected[i] = oldPadConn[i];
         g_lastInputDevice = oldDev;
 
         // Key repeat helper drives held-key scrolling without flooding.

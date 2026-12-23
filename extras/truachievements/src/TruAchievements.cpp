@@ -1,4 +1,4 @@
-// TruAchievements 0.8.31 - Local achievement parity for TRU PC (Steam 1.1, x86).
+// TruAchievements 0.8.32 - Local achievement parity for TRU PC (Steam 1.1, x86).
 //
 //
 //
@@ -7,6 +7,18 @@
 //
 //
 //
+//
+// 0.8.32 (pad footer prompts without needing a pad button press):
+//   - A controller reported by XInput is taken as the active prompt device as
+//     soon as it connects, and buttons, triggers or any stick count as pad
+//     activity. Passive mouse moves (including the game recentering its
+//     cursor) no longer flip the footer back to keyboard prompts; actual keys,
+//     mouse buttons and the wheel still do. If the last pad disconnects, the
+//     footer falls back to keyboard prompts.
+//   - TRU menu font glyphs are packed edge to edge in the atlas. Sampling
+//     with a half-texel inset keeps linear filtering inside each glyph's
+//     cell, so the next atlas glyph's left stroke no longer bleeds in as a
+//     thin vertical bar beside letters such as 'o'.
 //
 // 0.8.31 (S3: panel blocks game input):
 //   - Hooks PCCombinationInputDevice's combined input poll (0x483db0, vtable
@@ -1319,14 +1331,22 @@ static void BuildUiFonts(float scale) {
     g_uiBuiltScale = scale;
 }
 
+static bool AnyPadConnected(void) {
+    for (int i = 0; i < 4; ++i)
+        if (g_padConnected[i]) return true;
+    return false;
+}
+
 static void NoteInputDevice(int device) {
     if (device != kInputKeyboard && device != kInputPad) return;
-    g_lastInputDevice = device;
+    LONG prev = InterlockedExchange(&g_lastInputDevice, (LONG)device);
     g_lastInputActivityTick = GetTickCount64();
+    if (prev != device)
+        Log("overlay: prompt device %s", device == kInputPad ? "pad" : "keyboard");
 }
 
 static int EffectivePromptDevice(void) {
-    if ((int)g_lastInputDevice == kInputPad && g_padComboEnabled) return kInputPad;
+    if ((int)g_lastInputDevice == kInputPad && g_padComboEnabled && AnyPadConnected()) return kInputPad;
     return kInputKeyboard;
 }
 
@@ -1336,7 +1356,8 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         InterlockedExchangeAdd(&g_pendingWheelDelta, (LONG)(short)HIWORD(wParam));
         NoteInputDevice(kInputKeyboard);
         break;
-    case WM_MOUSEMOVE:
+    // Passive mouse moves (including the game recentering its cursor) must not
+    // flip footer prompts away from a connected pad; buttons/wheel/keys do.
     case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_RBUTTONDOWN:
@@ -1697,10 +1718,13 @@ static void GameTextDraw(ImDrawList* dl, ImVec2 pos, float cellPx, ImU32 col, co
         const UiGameGlyph* g = (c >= 0x20 && c < 0x7f && g_uiGlyphOk[c]) ? &g_uiGlyphs[c] : nullptr;
         if (!g) { cx += 12.0f * k; continue; }
         if (g->adv) {
-            float u0 = (float)g->x / g_uiFontAtlasW;
-            float v0 = (float)g->y / g_uiFontAtlasH;
-            float u1 = (float)(g->x + g->adv) / g_uiFontAtlasW;
-            float v1 = (float)((uint32_t)g->y + (uint32_t)g_uiFontCellH) / g_uiFontAtlasH;
+            // Inset by half a texel: glyphs are packed edge to edge in the
+            // atlas, so sampling the cell border with linear filtering would
+            // blend in the neighbouring glyph's first column (a stray |).
+            float u0 = ((float)g->x + 0.5f) / g_uiFontAtlasW;
+            float v0 = ((float)g->y + 0.5f) / g_uiFontAtlasH;
+            float u1 = ((float)(g->x + g->adv) - 0.5f) / g_uiFontAtlasW;
+            float v1 = ((float)((uint32_t)g->y + (uint32_t)g_uiFontCellH) - 0.5f) / g_uiFontAtlasH;
             dl->AddImage(tid, ImVec2(cx, cy), ImVec2(cx + (float)g->adv * k, cy + cellPx), ImVec2(u0, v0), ImVec2(u1, v1), col);
         }
         cx += (float)g->adv * k;
@@ -3025,6 +3049,7 @@ static void RenderOverlayFrame(IDirect3DDevice9* dev) {
                 g_padConnected[u] = connected;
                 if (connected) {
                     g_padNextProbe[u] = 0;
+                    padActivity = true;
                 } else {
                     g_lastPadButtons[u] = 0;
                     g_padNextProbe[u] = now + kPadProbeIntervalMs;
@@ -3045,8 +3070,17 @@ static void RenderOverlayFrame(IDirect3DDevice9* dev) {
                 if (b & XINPUT_GAMEPAD_RIGHT_SHOULDER) rbDown = true;
                 if (b & XINPUT_GAMEPAD_DPAD_UP) dpadUp = true;
                 if (b & XINPUT_GAMEPAD_DPAD_DOWN) dpadDown = true;
+                SHORT lx = st.Gamepad.sThumbLX;
                 SHORT ly = st.Gamepad.sThumbLY;
-                if (ly > kUiPadStickThreshold || ly < -kUiPadStickThreshold) stickActive = true;
+                SHORT rx = st.Gamepad.sThumbRX;
+                SHORT ry = st.Gamepad.sThumbRY;
+                if (lx > kUiPadStickThreshold || lx < -kUiPadStickThreshold ||
+                    ly > kUiPadStickThreshold || ly < -kUiPadStickThreshold ||
+                    rx > kUiPadStickThreshold || rx < -kUiPadStickThreshold ||
+                    ry > kUiPadStickThreshold || ry < -kUiPadStickThreshold ||
+                    st.Gamepad.bLeftTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD ||
+                    st.Gamepad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD)
+                    stickActive = true;
                 if (ly > kUiPadStickThreshold) stickUp = true;
                 if (ly < -kUiPadStickThreshold) stickDown = true;
             }
@@ -3057,6 +3091,8 @@ static void RenderOverlayFrame(IDirect3DDevice9* dev) {
             s_prevPadStickActive = stickActive;
         }
         if (gameForeground && padActivity) NoteInputDevice(kInputPad);
+        if (gameForeground && !AnyPadConnected() && (int)g_lastInputDevice == kInputPad)
+            NoteInputDevice(kInputKeyboard);
         if (gameForeground && comboDown && !g_prevPadComboDown) {
             g_menuOpen = !g_menuOpen;
             g_panelScroll[g_menuTab] = 0.0f;
@@ -5945,7 +5981,7 @@ DWORD WINAPI InitThread(LPVOID) {
     if (dot) strcpy(dot, ".ini"); else strcat(g_iniPath, ".ini");
 
     g_enabled = ReadIniBool("Achievements", "Enabled", false) ? 1 : 0;
-    Log("TruAchievements 0.8.31 init. Enabled=%ld", (long)g_enabled);
+    Log("TruAchievements 0.8.32 init. Enabled=%ld", (long)g_enabled);
     if (!g_enabled) { Log("disabled in ini"); return 0; }
 
     InitializeCriticalSection(&g_stateLock);
