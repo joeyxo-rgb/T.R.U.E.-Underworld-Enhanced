@@ -1,8 +1,10 @@
-// Offline logic test for TruAchievements (v0.8.36 source; covers v0.8.22-v0.8.36):
-// Master Survivalist awarded only by the Arctic finale native call, script scans
-// on a worker thread, custom toast WAV sound + game chime DRM/FSB4 decode, footer
-// prompts, font UV inset, input block, Title Update text loading, Swan Diver
-// 14/17/18 f16 un-gate, masked signatures, native awards.
+// Offline logic test for TruAchievements (v0.8.37 source; covers v0.8.22-v0.8.37):
+// unified anchor-prefiltered script scanner (single pass, fresh snapshot,
+// generation-protected apply, no redundant rescan), Master Survivalist from the
+// Arctic finale native call only, worker thread handoff, custom toast WAV sound
+// + game chime DRM/FSB4 decode, footer prompts, font UV inset, input block,
+// Title Update text loading, Swan Diver 14/17/18 f16 un-gate, masked signatures,
+// native awards.
 #include "../src/TruAchievements.cpp"
 
 static int g_fail = 0, g_pass = 0;
@@ -173,6 +175,106 @@ static size_t BuildTestWav(unsigned char* out, size_t cap, uint16_t formatTag,
     return total;
 }
 
+
+// ---- v0.8.37 unified script scanner test helpers ----
+static DWORD EmitValidScriptPatternCopy(unsigned char* q, const ScriptPattern& pat) {
+    for (int i = 0; i < pat.len; ++i) {
+        DWORD w = (pat.mask && !pat.mask[i]) ? (0x77000000u + (DWORD)i * 31u) : pat.words[i];
+        memcpy(q + i * 4, &w, 4);
+    }
+    switch (pat.family) {
+    case SCRIPT_PAT_HINT: {
+        DWORD op = 0x65000000u;
+        memcpy(q + kHint11SigToOperand - 4, &op, 4);
+        memcpy(q + kHint12OperandOff - 4, &op, 4);
+        break;
+    }
+    case SCRIPT_PAT_SR: {
+        const SrSigInfo& sig = kSrSigs[pat.localIdx];
+        memcpy(q + sig.guardOff, &sig.guardOld, 4);
+        DWORD call = 0x66000000u, check = 0x65000000u;
+        if (sig.isFinish) {
+            memcpy(q + sig.successPrintOff - 4, &call, 4);
+            memcpy(q + sig.checkOff - 4, &check, 4);
+        } else {
+            memcpy(q + sig.startPrintOff - 4, &call, 4);
+        }
+        break;
+    }
+    case SCRIPT_PAT_SD: {
+        const SdSigInfo& sig = kSdSigs[pat.localIdx];
+        memcpy(q + sig.guardOff, &sig.guardOld, 4);
+        DWORD op = 0x65000000u;
+        memcpy(q + sig.probeOff - 4, &op, 4);
+        break;
+    }
+    case SCRIPT_PAT_SW: {
+        if (pat.localIdx == 3) {
+            const SwSigInfo& sig = kSwKrakenStartSig;
+            memcpy(q + sig.guardOff, &sig.guardOld, 4);
+        } else {
+            const SwSigInfo& sig = kSwSigs[pat.localIdx];
+            memcpy(q + sig.guardOff, &sig.guardOld, 4);
+            DWORD op = 0x65000000u;
+            DWORD sticky = (pat.localIdx == 0) ? 0x140000d4u : 0x140000b8u;
+            memcpy(q + sig.setOff - 4, &op, 4);
+            memcpy(q + sig.setOff - 8, &sticky, 4);
+            DWORD entry = 0x12345000u + (DWORD)pat.localIdx;
+            memcpy(q + 0x1c, &entry, 4);
+        }
+        break;
+    }
+    case SCRIPT_PAT_CH: {
+        const ChSigInfo& sig = kChSigs[pat.localIdx];
+        memcpy(q + sig.guardOff, &sig.guardOld, 4);
+        break;
+    }
+    }
+    return (DWORD)(uintptr_t)q;
+}
+
+static void CorruptMaskedPatternWord(unsigned char* q, const ScriptPattern& pat) {
+    int idx = -1;
+    for (int i = 0; i < pat.len; ++i) {
+        if ((!pat.mask || pat.mask[i]) && i != pat.anchorIdx) { idx = i; break; }
+    }
+    if (idx >= 0) {
+        DWORD w = 0;
+        memcpy(&w, q + idx * 4, 4);
+        w ^= 0x11111111u;
+        memcpy(q + idx * 4, &w, 4);
+    }
+}
+
+static void CorruptScriptPatternValidation(unsigned char* q, const ScriptPattern& pat) {
+    switch (pat.family) {
+    case SCRIPT_PAT_HINT: {
+        DWORD bad = 0x66000000u;
+        memcpy(q + kHint11SigToOperand - 4, &bad, 4);
+        break;
+    }
+    case SCRIPT_PAT_SR:
+        memcpy(q + kSrSigs[pat.localIdx].guardOff, "\x09\x00\x00\x64", 4);
+        break;
+    case SCRIPT_PAT_SD:
+        memcpy(q + kSdSigs[pat.localIdx].guardOff, "\x09\x00\x00\x64", 4);
+        break;
+    case SCRIPT_PAT_SW:
+        if (pat.localIdx == 3) memcpy(q + kSwKrakenStartSig.guardOff, "\x09\x00\x00\x64", 4);
+        else memcpy(q + kSwSigs[pat.localIdx].guardOff, "\x09\x00\x00\x64", 4);
+        break;
+    case SCRIPT_PAT_CH:
+        memcpy(q + kChSigs[pat.localIdx].guardOff, "\x09\x00\x00\x64", 4);
+        break;
+    }
+}
+
+static volatile LONG g_testStaleHookCalls = 0;
+static void TestBumpScanGenerationHook() {
+    InterlockedIncrement(&g_testStaleHookCalls);
+    PublishScanInput(0x7777u, "l9_changed");
+}
+
 int main(int argc, char** argv) {
     // v0.8.23 startup crash fix: watchdog must not retain a stale device pointer.
     {
@@ -338,13 +440,26 @@ int main(int argc, char** argv) {
                   strstr(sbuf, "UpdateSpeedDemonTargets(cur.obj, cur.levelName)") == nullptr &&
                   strstr(sbuf, "UpdateSwanTargets(cur.obj, cur.levelName)") == nullptr &&
                   strstr(sbuf, "UpdateChapterTargets(cur.obj, cur.levelName)") == nullptr &&
-                  strstr(sbuf, "UpdateHintTargets(levelName)") != nullptr &&
-                  strstr(sbuf, "UpdateSpeedRunTargets(obj, levelName)") != nullptr &&
-                  strstr(sbuf, "UpdateSpeedDemonTargets(obj, levelName)") != nullptr &&
-                  strstr(sbuf, "UpdateSwanTargets(obj, levelName)") != nullptr &&
-                  strstr(sbuf, "UpdateChapterTargets(obj, levelName)") != nullptr,
+                  strstr(sbuf, "GetScanInputSnapshot(&obj, levelName, sizeof(levelName), &gen)") != nullptr &&
+                  strstr(sbuf, "RunScriptScanCycle(SCRIPT_FAM_ALL, obj, levelName, gen, true)") != nullptr,
                   "v0.8.35: progress poller no longer blocks on script memory scans (worker thread owns scans)");
-            check(strstr(sbuf, "TruAchievements 0.8.36 init. Enabled=%ld") != nullptr &&
+            check(strstr(sbuf, "// ==================== UNIFIED SCRIPT SCAN ENGINE (v0.8.37)") != nullptr &&
+                  strstr(sbuf, "static void ScanPatternMask(DWORD patternMask, ScriptScanHit* hits, int maxHits, int* hitCount)") != nullptr &&
+                  strstr(sbuf, "static void ScanPatternRegion(const unsigned char* p, size_t size, DWORD patternMask,") != nullptr &&
+                  strstr(sbuf, "static void EnsureScriptPatternCatalog()") != nullptr &&
+                  strstr(sbuf, "SCRIPT_ANCHOR_BUCKETS 64") != nullptr &&
+                  strstr(sbuf, "static const int kScriptAnchorIdx[SCRIPT_SCAN_PATTERN_COUNT]") != nullptr &&
+                  strstr(sbuf, "g_scanInputGen") != nullptr &&
+                  strstr(sbuf, "RunScriptScanCycle(SCRIPT_FAM_HINT, 0, levelName, 0, false)") != nullptr &&
+                  strstr(sbuf, "RunScriptScanCycle(SCRIPT_FAM_SR, obj, levelName, 0, false)") != nullptr &&
+                  strstr(sbuf, "RunScriptScanCycle(SCRIPT_FAM_SD, obj, levelName, 0, false)") != nullptr &&
+                  strstr(sbuf, "RunScriptScanCycle(SCRIPT_FAM_SW, obj, levelName, 0, false)") != nullptr &&
+                  strstr(sbuf, "RunScriptScanCycle(SCRIPT_FAM_CH, obj, levelName, 0, false)") != nullptr &&
+                  strstr(sbuf, "if (checkGen && !ScanGenerationCurrent(expectedGen))") != nullptr &&
+                  strstr(sbuf, "RestoreScriptScanState(&backup)") != nullptr &&
+                  strstr(sbuf, "discarded stale pass") != nullptr,
+                  "v0.8.37: unified single-pass anchor-prefiltered scanner with generation-protected snapshot apply");
+            check(strstr(sbuf, "TruAchievements 0.8.37 init. Enabled=%ld") != nullptr &&
                   strstr(sbuf, "if (cur.difficulty == cur.hardDifficulty)") == nullptr &&
                   strstr(sbuf, "Announce(\"state-endgame\", 2") == nullptr &&
                   strstr(sbuf, "Announce(\"state-endgame\", 46, detail)") != nullptr &&
@@ -352,7 +467,7 @@ int main(int argc, char** argv) {
                   strstr(sbuf, "hardest-difficulty achievement 2 at game end if difficulty==hardest") == nullptr &&
                   strstr(sbuf, "stickybool 0x2c=hardest-difficulty") == nullptr &&
                   strstr(sbuf, "legacyDifficulty=%.2f (hardestConstant=%.2f, logged only)") != nullptr,
-                  "v0.8.36: Master Survivalist id 2 no longer uses the PC-dead difficulty float; poller keeps id 46 only");
+                  "v0.8.36 (kept in v0.8.37): Master Survivalist id 2 no longer uses the PC-dead difficulty float; poller keeps id 46 only");
             check(strstr(sbuf, "Toast notifications on live unlocks") == nullptr &&
                   strstr(sbuf, "Earned state kept in TruAchievements.state") != nullptr &&
                   strstr(sbuf, "Treasures %lu/179") == nullptr &&
@@ -2094,7 +2209,7 @@ int main(int argc, char** argv) {
               "v0.8.36: Master Survivalist id 2 comes only from the Arctic finale native call (index 8)");
     }
 
-    // ---- v0.8.35 script scan worker handoff ----
+    // ---- v0.8.35/v0.8.37 script scan worker handoff + generation ----
     {
         DWORD o = 0;
         char ln[64] = "x";
@@ -2105,23 +2220,286 @@ int main(int argc, char** argv) {
         g_scanInputObj = 0;
         g_scanInputLevel[0] = 0;
         g_scanInputValid = false;
+        g_scanInputGen = 0;
         check(!GetScanInput(&o, ln, sizeof(ln)) && ln[0] == 0,
               "v0.8.35: scan input invalid before the first snapshot");
         PublishScanInput(0x1234u, "l3_main_bedroom");
         check(GetScanInput(&o, ln, sizeof(ln)) && o == 0x1234u &&
               strcmp(ln, "l3_main_bedroom") == 0,
               "v0.8.35: scan worker receives latest progress object and level name");
+        LONG gen0 = 0, gen1 = 0, gen2 = 0;
+        check(GetScanInputSnapshot(&o, ln, sizeof(ln), &gen0) && gen0 == 1,
+              "v0.8.37: first published snapshot starts generation at 1");
+        PublishScanInput(0x1234u, "l3_main_bedroom");
+        check(GetScanInputSnapshot(&o, ln, sizeof(ln), &gen1) && gen1 == gen0,
+              "v0.8.37: republishing the same object/level keeps the generation unchanged");
+        PublishScanInput(0x1235u, "l3_main_bedroom");
+        check(GetScanInputSnapshot(&o, ln, sizeof(ln), &gen2) && gen2 == gen0 + 1,
+              "v0.8.37: object/level change increments the snapshot generation");
         PublishScanInput(0x5678u, "");
         check(GetScanInput(&o, ln, sizeof(ln)) && o == 0x5678u && ln[0] == 0,
               "v0.8.35: scan worker accepts an empty level name (menu/loading)");
         check(!GetScanInput(nullptr, ln, sizeof(ln)) &&
               !GetScanInput(&o, nullptr, sizeof(ln)) &&
-              !GetScanInput(&o, ln, 0),
+              !GetScanInput(&o, ln, 0) &&
+              !GetScanInputSnapshot(nullptr, ln, sizeof(ln), nullptr) &&
+              !GetScanInputSnapshot(&o, nullptr, sizeof(ln), nullptr) &&
+              !GetScanInputSnapshot(&o, ln, 0, nullptr),
               "v0.8.35: scan input getter rejects null/zero buffers");
+
+        // v0.8.37: a pass whose generation changes mid-scan is discarded:
+        // no guard patch and no scan state (foundMask/counters/level) committed.
+        EnsureScriptPatternCatalog();
+        unsigned char* srm = (unsigned char*)VirtualAlloc(nullptr, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(srm != nullptr, "v0.8.37: VirtualAlloc stale-scan test buffer");
+        if (srm) {
+            memset(srm, 0, 0x4000);
+            unsigned char* q = srm + 0x100;
+            DWORD addr = EmitValidScriptPatternCopy(q, g_scriptPatterns[SCRIPT_SCAN_SR_BASE + 0]);
+            DWORD guardAddr = addr + kSrSigs[0].guardOff;
+            check(*(DWORD*)(uintptr_t)guardAddr == kSrSigs[0].guardOld,
+                  "v0.8.37: stale test SR copy starts with unpatched guard");
+            strcpy_s(g_srScanLevel, sizeof(g_srScanLevel), "old_level");
+            g_srScanObj = 0x1111u;
+            g_srFoundMask = 0x2u;
+            g_srLastScanTick = 12345u;
+            g_srLoggedMissing = true;
+            g_srFinishCount = 0;
+            g_srStartCount = 0;
+            LONG genBefore = 0;
+            check(GetScanInputSnapshot(&o, ln, sizeof(ln), &genBefore) && genBefore > gen2,
+                  "v0.8.37: snapshot getter exposes current generation after publish changes");
+            g_testStaleHookCalls = 0;
+            g_scriptScanMidPassHook = TestBumpScanGenerationHook;
+            int rc = RunScriptScanCycle(SCRIPT_FAM_SR, 0x2222u, "dlc2_goo_room", genBefore, true);
+            g_scriptScanMidPassHook = nullptr;
+            check(rc == SCRIPT_SCAN_STALE &&
+                  InterlockedCompareExchange(&g_testStaleHookCalls, 0, 0) == 1,
+                  "v0.8.37: stale mid-scan generation change returns SCRIPT_SCAN_STALE");
+            check(*(DWORD*)(uintptr_t)guardAddr == kSrSigs[0].guardOld,
+                  "v0.8.37: stale generation pass leaves the SR guard unpatched");
+            check(strcmp(g_srScanLevel, "old_level") == 0 && g_srScanObj == 0x1111u &&
+                  g_srFoundMask == 0x2u && g_srLastScanTick == 12345u &&
+                  g_srLoggedMissing && g_srStartCount == 0 && g_srFinishCount == 0,
+                  "v0.8.37: stale generation pass restores scan state (no partial mutation)");
+            VirtualFree(srm, 0, MEM_RELEASE);
+        }
+        DeleteCriticalSection(&g_scanInputLock);
         g_scanInputLockInit = false;
         g_scanInputValid = false;
         g_scanInputObj = 0;
         g_scanInputLevel[0] = 0;
+    }
+
+    // ---- v0.8.37 unified scanner: 26 anchors, negatives, noise timing ----
+    {
+        EnsureScriptPatternCatalog();
+        check(g_scriptPatternCount == SCRIPT_SCAN_PATTERN_COUNT &&
+              SCRIPT_SCAN_PATTERN_COUNT == 26,
+              "v0.8.37: catalog registers all 26 script patterns (1 hint + 5 SR + 7 SD + 4 SW + 9 CH)");
+        bool anchorsValid = true;
+        for (int i = 0; i < SCRIPT_SCAN_PATTERN_COUNT; ++i) {
+            const ScriptPattern& pat = g_scriptPatterns[i];
+            if (pat.anchorIdx < 0 || pat.anchorIdx >= pat.len ||
+                (pat.mask && !pat.mask[pat.anchorIdx]) || pat.anchorIdx != kScriptAnchorIdx[i] ||
+                pat.anchorVal != pat.words[pat.anchorIdx]) anchorsValid = false;
+        }
+        check(anchorsValid, "v0.8.37: every pattern's anchor index is a masked word and matches kScriptAnchorIdx");
+
+        const DWORD allMask = (1u << SCRIPT_SCAN_PATTERN_COUNT) - 1u;
+        const size_t bufSize = 0x10000;
+        unsigned char* buf = (unsigned char*)VirtualAlloc(nullptr, bufSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(buf != nullptr, "v0.8.37: VirtualAlloc positive/negative pattern buffer");
+        if (buf) {
+            const size_t stride = 0x600;
+            const size_t firstOff = 0x100;
+            DWORD expectedAddr[SCRIPT_SCAN_PATTERN_COUNT] = {0};
+            memset(buf, 0, bufSize);
+            for (int i = 0; i < SCRIPT_SCAN_PATTERN_COUNT; ++i) {
+                expectedAddr[i] = EmitValidScriptPatternCopy(buf + firstOff + (size_t)i * stride, g_scriptPatterns[i]);
+            }
+            ScriptScanHit hits[SCRIPT_SCAN_MAX_HITS];
+            int hitCount = 0;
+            ScanPatternRegion(buf, bufSize, allMask, hits, SCRIPT_SCAN_MAX_HITS, &hitCount);
+            int seenPat[SCRIPT_SCAN_PATTERN_COUNT] = {0};
+            bool addrOk = true;
+            for (int h = 0; h < hitCount; ++h) {
+                int pi = hits[h].patternIdx;
+                if (pi < 0 || pi >= SCRIPT_SCAN_PATTERN_COUNT) { addrOk = false; continue; }
+                ++seenPat[pi];
+                if (hits[h].codeAddr != expectedAddr[pi]) addrOk = false;
+            }
+            bool allFoundOnce = (hitCount == SCRIPT_SCAN_PATTERN_COUNT) && addrOk;
+            for (int i = 0; i < SCRIPT_SCAN_PATTERN_COUNT; ++i) if (seenPat[i] != 1) allFoundOnce = false;
+            check(allFoundOnce, "v0.8.37: positive anchor prefilter + verification finds all 26 synthetic pattern copies once");
+            // Verify representative extracted fields per family.
+            bool fieldsOk = true;
+            for (int h = 0; h < hitCount; ++h) {
+                const ScriptPattern& pat = g_scriptPatterns[hits[h].patternIdx];
+                if (pat.family == SCRIPT_PAT_HINT) {
+                    if (hits[h].operand1 != hits[h].codeAddr + kHint11SigToOperand ||
+                        hits[h].operand2 != hits[h].codeAddr + kHint12OperandOff) fieldsOk = false;
+                } else if (pat.family == SCRIPT_PAT_SR) {
+                    if (hits[h].guard != kSrSigs[pat.localIdx].guardOld) fieldsOk = false;
+                } else if (pat.family == SCRIPT_PAT_SD) {
+                    if (hits[h].guard != kSdSigs[pat.localIdx].guardOld) fieldsOk = false;
+                } else if (pat.family == SCRIPT_PAT_SW) {
+                    if (pat.localIdx == 3) {
+                        if (hits[h].guard != kSwKrakenStartSig.guardOld) fieldsOk = false;
+                    } else if (hits[h].guard != kSwSigs[pat.localIdx].guardOld ||
+                               hits[h].stickyInsn != ((pat.localIdx == 0) ? 0x140000d4u : 0x140000b8u)) fieldsOk = false;
+                } else if (pat.family == SCRIPT_PAT_CH) {
+                    if (hits[h].guard != kChSigs[pat.localIdx].guardOld) fieldsOk = false;
+                }
+            }
+            check(fieldsOk, "v0.8.37: hit validation extracts hint operands / SR-SD-SW-CH guard / SW sticky instruction");
+
+            // Negative 1: every copy has a corrupted non-anchor masked word.
+            memset(buf, 0, bufSize);
+            for (int i = 0; i < SCRIPT_SCAN_PATTERN_COUNT; ++i) {
+                unsigned char* q = buf + firstOff + (size_t)i * stride;
+                EmitValidScriptPatternCopy(q, g_scriptPatterns[i]);
+                CorruptMaskedPatternWord(q, g_scriptPatterns[i]);
+            }
+            hitCount = 0;
+            ScanPatternRegion(buf, bufSize, allMask, hits, SCRIPT_SCAN_MAX_HITS, &hitCount);
+            check(hitCount == 0, "v0.8.37: negative buffer (corrupted masked word in all 26 copies) yields zero hits");
+
+            // Negative 2: full signature matches but post-anchor validation metadata is wrong.
+            memset(buf, 0, bufSize);
+            for (int i = 0; i < SCRIPT_SCAN_PATTERN_COUNT; ++i) {
+                unsigned char* q = buf + firstOff + (size_t)i * stride;
+                EmitValidScriptPatternCopy(q, g_scriptPatterns[i]);
+                CorruptScriptPatternValidation(q, g_scriptPatterns[i]);
+            }
+            hitCount = 0;
+            ScanPatternRegion(buf, bufSize, allMask, hits, SCRIPT_SCAN_MAX_HITS, &hitCount);
+            check(hitCount == 0, "v0.8.37: negative buffer (wrong guard/opcode metadata in all 26 copies) yields zero hits");
+            VirtualFree(buf, 0, MEM_RELEASE);
+        }
+
+        // Large synthetic noise buffer: finds embedded copies and scans fast.
+        const size_t noiseSize = 8u * 1024u * 1024u;
+        unsigned char* noise = (unsigned char*)VirtualAlloc(nullptr, noiseSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(noise != nullptr, "v0.8.37: VirtualAlloc 8 MiB noise buffer");
+        if (noise) {
+            DWORD x = 0x12345678u;
+            for (size_t off = 0; off < noiseSize; off += 4) {
+                x = x * 1664525u + 1013904223u;
+                memcpy(noise + off, &x, 4);
+            }
+            struct { int pat; size_t off; } embed[5] = {
+                { 0, 0x10000u }, { 1, 0x200000u }, { 6, 0x400000u }, { 13, 0x600000u }, { 21, noiseSize - 0x20000u }
+            };
+            DWORD embedAddr[5];
+            for (int k = 0; k < 5; ++k)
+                embedAddr[k] = EmitValidScriptPatternCopy(noise + embed[k].off, g_scriptPatterns[embed[k].pat]);
+            ScriptScanHit hits[SCRIPT_SCAN_MAX_HITS];
+            int hitCount = 0;
+            DWORD t0 = GetTickCount();
+            ScanPatternRegion(noise, noiseSize, allMask, hits, SCRIPT_SCAN_MAX_HITS, &hitCount);
+            DWORD elapsed = GetTickCount() - t0;
+            bool foundAll = (hitCount == 5);
+            for (int k = 0; k < 5; ++k) {
+                bool found = false;
+                for (int h = 0; h < hitCount; ++h)
+                    if (hits[h].codeAddr == embedAddr[k] && hits[h].patternIdx == embed[k].pat) found = true;
+                if (!found) foundAll = false;
+            }
+            check(foundAll, "v0.8.37: 8 MiB synthetic noise scan finds all 5 embedded script copies");
+            check(elapsed < 2000u, "v0.8.37: 8 MiB anchor-prefiltered scan completes within 2 s (oracle: fast single pass)");
+            VirtualFree(noise, 0, MEM_RELEASE);
+        }
+    }
+
+    // ---- v0.8.37 combined worker cycle, fresh snapshot reset, no redundant rescan ----
+    {
+        EnsureScriptPatternCatalog();
+        g_srMode = 2; g_sdMode = 2; g_swMode = 0; g_chapters = true;
+        unsigned char* buf = (unsigned char*)VirtualAlloc(nullptr, 0x10000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(buf != nullptr, "v0.8.37: VirtualAlloc combined-cycle buffer");
+        if (buf) {
+            memset(buf, 0, 0x10000);
+            g_sdScanLevel[0] = 0; g_sdScanObj = 0; g_sdFoundMask = 0; g_sdLastScanTick = 0;
+            g_sdScanAttempts = 0; g_sdLoggedMissing = false; g_sdFinishCount = 0; g_sdStartCount = 0;
+            g_chScanLevel[0] = 0; g_chScanObj = 0; g_chFoundMask = 0; g_chLoggedFoundMask = 0;
+            g_chLastScanTick = 0; g_chScanAttempts = 0;
+            size_t off = 0x100;
+            DWORD gsd[3] = {0}, gch = 0;
+            for (int k = 0; k < 3; ++k) {
+                unsigned char* q = buf + off;
+                EmitValidScriptPatternCopy(q, g_scriptPatterns[SCRIPT_SCAN_SD_BASE + k]);
+                gsd[k] = (DWORD)(uintptr_t)q + kSdSigs[k].guardOff;
+                off += 0x600;
+            }
+            unsigned char* qch = buf + off;
+            EmitValidScriptPatternCopy(qch, g_scriptPatterns[SCRIPT_SCAN_CH_BASE + 4]);
+            gch = (DWORD)(uintptr_t)qch + kChSigs[4].guardOff;
+            off += 0x600;
+            LONG pass0 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            int rc = RunScriptScanCycle(SCRIPT_FAM_ALL, 0x2001u, "l4_ballcourt", 0, false);
+            LONG pass1 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            check(rc == SCRIPT_SCAN_DONE && pass1 == pass0 + 1,
+                  "v0.8.37: combined worker cycle scans SD + CH families in one memory pass");
+            check((g_sdFoundMask & 0x7u) == 0x7u && (g_chFoundMask & (1u << 4)) != 0,
+                  "v0.8.37: combined pass finds Xibalba speed demons and Mexico chapter expected masks");
+            check(*(DWORD*)(uintptr_t)gsd[0] == 0x64000000u && *(DWORD*)(uintptr_t)gsd[1] == 0x64000000u &&
+                  *(DWORD*)(uintptr_t)gsd[2] == 0x64000000u && *(DWORD*)(uintptr_t)gch == 0x64000000u,
+                  "v0.8.37: combined pass patches all found guards in the same pass");
+            rc = RunScriptScanCycle(SCRIPT_FAM_ALL, 0x2001u, "l4_ballcourt", 0, false);
+            LONG pass2 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            check(rc == SCRIPT_SCAN_IDLE && pass2 == pass1,
+                  "v0.8.37: no redundant rescan once expected masks are complete");
+            unsigned char* qex = buf + off;
+            EmitValidScriptPatternCopy(qex, g_scriptPatterns[SCRIPT_SCAN_CH_BASE + 4]);
+            DWORD gex = (DWORD)(uintptr_t)qex + kChSigs[4].guardOff;
+            rc = RunScriptScanCycle(SCRIPT_FAM_ALL, 0x2001u, "l4_ballcourt", 0, false);
+            check(rc == SCRIPT_SCAN_IDLE && *(DWORD*)(uintptr_t)gex == kChSigs[4].guardOld,
+                  "v0.8.37: ready level stays idle; newly loaded copy is not scanned until level/obj change");
+            rc = RunScriptScanCycle(SCRIPT_FAM_ALL, 0x2002u, "l4_ballcourt", 0, false);
+            LONG pass3 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            check(rc == SCRIPT_SCAN_DONE && pass3 == pass2 + 1 &&
+                  *(DWORD*)(uintptr_t)gex == 0x64000000u && (g_chFoundMask & (1u << 4)) != 0,
+                  "v0.8.37: obj change resets masks and catches late-loaded copy (fresh snapshot)");
+            VirtualFree(buf, 0, MEM_RELEASE);
+        }
+    }
+
+    // ---- v0.8.37 chapter retry while expected script is missing ----
+    {
+        EnsureScriptPatternCatalog();
+        g_srMode = 2; g_sdMode = 2; g_swMode = 0; g_chapters = true;
+        unsigned char* buf = (unsigned char*)VirtualAlloc(nullptr, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        check(buf != nullptr, "v0.8.37: VirtualAlloc chapter retry buffer");
+        if (buf) {
+            memset(buf, 0, 0x4000);
+            g_chScanLevel[0] = 0; g_chScanObj = 0; g_chFoundMask = 0; g_chLoggedFoundMask = 0;
+            g_chLastScanTick = 0; g_chScanAttempts = 0;
+            LONG pass0 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            int rc = RunScriptScanCycle(SCRIPT_FAM_ALL, 0x3001u, "l2_cliffclimb", 0, false);
+            LONG pass1 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            check(rc == SCRIPT_SCAN_DONE && pass1 == pass0 + 1 &&
+                  (g_chFoundMask & (1u << 2)) == 0 && g_chScanAttempts == 1,
+                  "v0.8.37: chapter scan retries while expected Thailand finale is missing");
+            rc = RunScriptScanCycle(SCRIPT_FAM_ALL, 0x3001u, "l2_cliffclimb", 0, false);
+            LONG pass2 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            check(rc == SCRIPT_SCAN_IDLE && pass2 == pass1,
+                  "v0.8.37: chapter retry loop respects its 2 s interval");
+            unsigned char* q = buf + 0x100;
+            EmitValidScriptPatternCopy(q, g_scriptPatterns[SCRIPT_SCAN_CH_BASE + 2]);
+            DWORD gq = (DWORD)(uintptr_t)q + kChSigs[2].guardOff;
+            g_chLastScanTick = GetTickCount() - 3000u;
+            rc = RunScriptScanCycle(SCRIPT_FAM_ALL, 0x3001u, "l2_cliffclimb", 0, false);
+            LONG pass3 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            check(rc == SCRIPT_SCAN_DONE && pass3 == pass2 + 1 && g_chScanAttempts == 2 &&
+                  (g_chFoundMask & (1u << 2)) != 0 && *(DWORD*)(uintptr_t)gq == 0x64000000u,
+                  "v0.8.37: chapter retry after interval finds and patches the late-loaded finale script");
+            rc = RunScriptScanCycle(SCRIPT_FAM_ALL, 0x3001u, "l2_cliffclimb", 0, false);
+            LONG pass4 = InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0);
+            check(rc == SCRIPT_SCAN_IDLE && pass4 == pass3,
+                  "v0.8.37: chapter stops rescanning once its expected script is found");
+            VirtualFree(buf, 0, MEM_RELEASE);
+        }
     }
 
     VirtualFree(mem, 0, MEM_RELEASE);

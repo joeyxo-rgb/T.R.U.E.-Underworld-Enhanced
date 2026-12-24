@@ -1,4 +1,4 @@
-// TruAchievements 0.8.36 - Local achievement parity for TRU PC (Steam 1.1, x86).
+// TruAchievements 0.8.37 - Local achievement parity for TRU PC (Steam 1.1, x86).
 //
 //
 //
@@ -8,6 +8,20 @@
 //
 //
 //
+// 0.8.37 (script scanner latency / stale snapshot / redundant rescan fix):
+//   - v0.8.35 moved script scans to a worker, but each family still made its
+//     own whole-memory pass with nested signature loops (about 100 s per pass
+//     on a loaded level), so the level snapshot went stale and chapter/speed
+//     demon guards were patched after the player had moved on.
+//   - v0.8.37 scans all enabled families in one pass over private writable
+//     memory, prefiltered by one DWORD anchor per signature (per-pass bloom +
+//     bucket list) with full masked-signature validation.  The worker runs one
+//     combined pass per cycle; direct Update* calls still run their own family.
+//   - Scan input carries a generation counter; passes that finish after an
+//     obj/level change are discarded without patching and retried immediately.
+//   - Per-family masks stop rescanning once expected targets are ready; chapter
+//     scans stop when the level's finale signature(s) are found and use bounded
+//     2 s/5 s retries while missing scripts may still be loading.
 // 0.8.36 (hardest-difficulty achievement id 2 from the game's own finale check only):
 //   - On PC the legacy difficulty float at 0x8ab648 stays 1.0f, so the poller's
 //     end-game comparison with the hardest constant 0x84289c could never be
@@ -4807,76 +4821,55 @@ static const DWORD kHint11Func3Sig[15] = {
 static const DWORD kHint11SigToOperand = 0xaa4 - 0x784; // 0x320: op65 operand word (hint_11 popup)
 static const DWORD kHint12OperandOff = 0xb4c - 0x784;  // 0x3c8: op65 operand word (hint_12 lock-on hint)
 
-static void ScanHintTargets() {
-    DWORD found[8] = {0};
-    DWORD found12[8] = {0};
-    int nf = 0;
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    DWORD addr = (DWORD)(uintptr_t)si.lpMinimumApplicationAddress;
-    DWORD maxAddr = (DWORD)(uintptr_t)si.lpMaximumApplicationAddress;
-    while (addr < maxAddr && nf < 8) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQuery((const void*)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
-        DWORD base = (DWORD)(uintptr_t)mbi.BaseAddress;
-        DWORD size = (DWORD)mbi.RegionSize;
-        // Only private writable heaps (where the engine copies/relocates DRM
-        // script sections); skip images and huge mapped bigfiles.
-        bool readable = (mbi.State == MEM_COMMIT) && (mbi.Type == MEM_PRIVATE) &&
-            !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-        if (readable && size >= 0x400) {
-            const unsigned char* p = (const unsigned char*)mbi.BaseAddress;
-            size_t limit = (size_t)size - 0x400;
-            __try {
-                for (size_t off = 0; off <= limit; off += 4) {
-                    if (memcmp(p + off, kHint11Func3Sig, sizeof(kHint11Func3Sig)) == 0) {
-                        DWORD operandAddr = base + (DWORD)off + kHint11SigToOperand;
-                        DWORD operandAddr12 = base + (DWORD)off + kHint12OperandOff;
-                        DWORD opcodeWord = 0, opcodeWord12 = 0;
-                        if (SafeRead((const void*)(operandAddr - 4), &opcodeWord, 4) && opcodeWord == 0x65000000 &&
-                            SafeRead((const void*)(operandAddr12 - 4), &opcodeWord12, 4) && opcodeWord12 == 0x65000000) {
-                            found[nf] = operandAddr;
-                            found12[nf] = operandAddr12;
-                            ++nf;
-                            if (nf >= 8) break;
-                        }
-                    }
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                // region changed while scanning; skip it
-            }
-        }
-        DWORD next = base + size;
-        if (next <= addr) break;
-        addr = next;
-    }
-    for (int i = 0; i < nf; ++i) { g_hint11Operands[i] = found[i]; g_hint12Operands[i] = found12[i]; }
-    InterlockedExchange(&g_hintTargetCount, nf);
-    if (nf > 0) {
-        DWORD funcsEntry = 0, nativeFn = 0;
-        SafeRead((const void*)found[0], &funcsEntry, 4);
-        if (funcsEntry) SafeRead((const void*)(uintptr_t)(funcsEntry + 0x14), &nativeFn, 4);
-        Log("dlc2 hint hook: %d script 23101 func3 copy(ies) found; hint_11 operand=%p hint_12 operand=%p funcsEntry=%p native=%p proxy=%d",
-            nf, (void*)(uintptr_t)found[0], (void*)(uintptr_t)found12[0], (void*)(uintptr_t)funcsEntry, (void*)(uintptr_t)nativeFn, g_dlc2HintProxy);
-    }
-}
+// ==================== UNIFIED SCRIPT SCAN ENGINE (v0.8.37) ====================
+// v0.8.35 moved the in-memory script searches to a worker thread, but every
+// family still walked all private writable memory separately with nested
+// signature loops (about 100 s per pass on a loaded level).  A single scan
+// blocked the worker for minutes, so the published level snapshot went stale,
+// new levels were scanned with old state and chapter/speed-demon guards were
+// patched after the player had already moved on.  v0.8.37 scans all enabled
+// families in one pass, prefiltered by one DWORD anchor per signature (small
+// per-pass bloom filter + bucket list), and commits hits/patches only while
+// the published snapshot generation is still current.
+#define SCRIPT_SCAN_PATTERN_COUNT 26
+#define SCRIPT_SCAN_HINT_PATTERN 0
+#define SCRIPT_SCAN_SR_BASE 1
+#define SCRIPT_SCAN_SD_BASE 6
+#define SCRIPT_SCAN_SW_BASE 13
+#define SCRIPT_SCAN_CH_BASE 17
+#define SCRIPT_SCAN_MASK_HINT (1u << SCRIPT_SCAN_HINT_PATTERN)
+#define SCRIPT_SCAN_MASK_SR_ALL (0x1Fu << SCRIPT_SCAN_SR_BASE)
+#define SCRIPT_SCAN_MASK_SD_ALL (0x7Fu << SCRIPT_SCAN_SD_BASE)
+#define SCRIPT_SCAN_MASK_SW_ALL (0xFu << SCRIPT_SCAN_SW_BASE)
+#define SCRIPT_SCAN_MASK_CH_ALL (0x1FFu << SCRIPT_SCAN_CH_BASE)
+#define SCRIPT_SCAN_MAX_HITS 512
+#define SCRIPT_ANCHOR_BUCKETS 64
+
+enum ScriptScanFamilyMask {
+    SCRIPT_FAM_HINT = 1u << 0,
+    SCRIPT_FAM_SR = 1u << 1,
+    SCRIPT_FAM_SD = 1u << 2,
+    SCRIPT_FAM_SW = 1u << 3,
+    SCRIPT_FAM_CH = 1u << 4,
+    SCRIPT_FAM_ALL = 0x1Fu
+};
+
+enum ScriptScanCycleResult {
+    SCRIPT_SCAN_IDLE = 0,
+    SCRIPT_SCAN_DONE = 1,
+    SCRIPT_SCAN_STALE = 2
+};
+
+static int LevelPrefix(const char* name);
+static volatile LONG g_scanInputGen = 0;
+static CRITICAL_SECTION g_scanInputLock;
+static bool g_scanInputLockInit = false;
+static int RunScriptScanCycle(DWORD familyMask, DWORD obj, const char* levelName,
+                              LONG expectedGen, bool checkGen);
 
 static void UpdateHintTargets(const char* levelName) {
     if (!levelName || !levelName[0]) return;
-    if (strcmp(levelName, g_hintScanLevel) != 0) {
-        strcpy_s(g_hintScanLevel, sizeof(g_hintScanLevel), levelName);
-        InterlockedExchange(&g_hintTargetCount, 0);
-        g_hintLastScanTick = 0;
-    }
-    if (_strnicmp(levelName, "dlc_yggdrasil", 13) != 0) return;
-    if (InterlockedCompareExchange(&g_hintTargetCount, 0, 0) > 0) return;
-    DWORD now = GetTickCount();
-    if (g_hintLastScanTick && (DWORD)(now - g_hintLastScanTick) < 2000) return;
-    g_hintLastScanTick = now;
-    ScanHintTargets();
-    if (InterlockedCompareExchange(&g_hintTargetCount, 0, 0) == 0)
-        Log("dlc2 hint hook: script 23101 func3 signature not found yet in %s (will rescan)", levelName);
+    RunScriptScanCycle(SCRIPT_FAM_HINT, 0, levelName, 0, false);
 }
 
 
@@ -5183,16 +5176,6 @@ static void OnSpeedRunOp65(DWORD operandAddr) {
     }
 }
 
-static bool MatchSrSig(const unsigned char* p, const SrSigInfo& sig) {
-    for (int i = 0; i < sig.len; ++i) {
-        if (!sig.mask[i]) continue;
-        DWORD v;
-        memcpy(&v, p + i * 4, 4);
-        if (v != sig.words[i]) return false;
-    }
-    return true;
-}
-
 static void AddSrFinish(DWORD printAddr, DWORD checkAddr, int ach) {
     LONG n = InterlockedCompareExchange(&g_srFinishCount, 0, 0);
     if (n > SR_MAX_COPIES) n = SR_MAX_COPIES;
@@ -5214,72 +5197,6 @@ static void AddSrStart(DWORD printAddr, int kind) {
     InterlockedExchange(&g_srStartCount, n + 1);
 }
 
-static void ScanSpeedRunTargets(DWORD allowMask) {
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    DWORD addr = (DWORD)(uintptr_t)si.lpMinimumApplicationAddress;
-    DWORD maxAddr = (DWORD)(uintptr_t)si.lpMaximumApplicationAddress;
-    int maxLen = 0;
-    for (int k = 0; k < 5; ++k) if (kSrSigs[k].len > maxLen) maxLen = kSrSigs[k].len;
-    while (addr < maxAddr) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQuery((const void*)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
-        DWORD base = (DWORD)(uintptr_t)mbi.BaseAddress;
-        DWORD size = (DWORD)mbi.RegionSize;
-        bool readable = (mbi.State == MEM_COMMIT) && (mbi.Type == MEM_PRIVATE) &&
-            !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-        if (readable && size >= (DWORD)(maxLen * 4 + 0x200)) {
-            const unsigned char* p = (const unsigned char*)mbi.BaseAddress;
-            size_t limit = (size_t)size - (size_t)(maxLen * 4 + 0x200);
-            DWORD oldProt = 0;
-            bool madeWritable = false;
-            if (!(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY))) madeWritable = false;
-            __try {
-                for (size_t off = 0; off <= limit; off += 4) {
-                    const unsigned char* q = p + off;
-                    for (int k = 0; k < 5; ++k) {
-                        const SrSigInfo& sig = kSrSigs[k];
-                        if (!(allowMask & (1u << sig.kindBit))) continue;
-                        if (!MatchSrSig(q, sig)) continue;
-                        DWORD guard = 0;
-                        if (!SafeRead(q + sig.guardOff, &guard, 4)) continue;
-                        if (guard != sig.guardOld && guard != 0x64000000u) continue;
-                        DWORD ins = 0;
-                        if (sig.isFinish) {
-                            if (!SafeRead(q + sig.successPrintOff - 4, &ins, 4) || ins != 0x66000000u) continue;
-                            if (!SafeRead(q + sig.checkOff - 4, &ins, 4) || ins != 0x65000000u) continue;
-                        } else {
-                            if (!SafeRead(q + sig.startPrintOff - 4, &ins, 4) || ins != 0x66000000u) continue;
-                        }
-                        DWORD codeAddr = (DWORD)(uintptr_t)q;
-                        bool patchedNow = false;
-                        if (guard == sig.guardOld) {
-                            patchedNow = PatchDword((void*)(q + sig.guardOff), 0x64000000u);
-                            DWORD after = 0;
-                            SafeRead(q + sig.guardOff, &after, 4);
-                            Log("dlc2 speedrun: found %s copy at %p; guard %s (%#lx -> %#lx, mode=%d)",
-                                sig.name, (void*)(uintptr_t)codeAddr, (after == 0x64000000u) ? "patched" : "PATCH FAILED",
-                                (unsigned long)guard, (unsigned long)after, g_srMode);
-                            if (after != 0x64000000u) continue;
-                            (void)patchedNow;
-                        }
-                        if (sig.isFinish) AddSrFinish(codeAddr + sig.successPrintOff, codeAddr + sig.checkOff, sig.achId);
-                        else AddSrStart(codeAddr + sig.startPrintOff, sig.kindBit);
-                        g_srFoundMask |= (1u << sig.kindBit);
-                    }
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                // region changed while scanning; skip it
-            }
-            (void)madeWritable; (void)oldProt;
-        }
-        DWORD next = base + size;
-        if (next <= addr) break;
-        addr = next;
-    }
-}
-
 static DWORD SpeedRunExpectedMask(const char* levelName) {
     if (!levelName || !levelName[0]) return 0;
     if (ContainsNoCase(levelName, "dlc2_hall_ceremony_goo")) return 0x1u | 0x8u;        // start_ref + fin_ref_alt
@@ -5290,34 +5207,8 @@ static DWORD SpeedRunExpectedMask(const char* levelName) {
 
 static void UpdateSpeedRunTargets(DWORD obj, const char* levelName) {
     if (g_srMode <= 0 || !levelName || !levelName[0]) return;
-    if (strcmp(levelName, g_srScanLevel) != 0 || obj != g_srScanObj) {
-        strcpy_s(g_srScanLevel, sizeof(g_srScanLevel), levelName);
-        g_srScanObj = obj;
-        InterlockedExchange(&g_srFinishCount, 0);
-        InterlockedExchange(&g_srStartCount, 0);
-        g_srFoundMask = 0;
-        g_srLastScanTick = 0;
-        g_srLoggedMissing = false;
-    }
-    DWORD want = SpeedRunExpectedMask(levelName);
-    if (!want) return;
-    if ((g_srFoundMask & want) == want) return;
-    DWORD now = GetTickCount();
-    if (g_srLastScanTick && (DWORD)(now - g_srLastScanTick) < 2000) return;
-    g_srLastScanTick = now;
-    ScanSpeedRunTargets(want);
-    if ((g_srFoundMask & want) != want) {
-        if (!g_srLoggedMissing) {
-            g_srLoggedMissing = true;
-            Log("dlc2 speedrun: target scripts not all found yet in %s (foundMask=%#lx want=%#lx mode=%d; will rescan)",
-                levelName, (unsigned long)g_srFoundMask, (unsigned long)want, g_srMode);
-        }
-    } else {
-        Log("dlc2 speedrun: targets ready in %s (foundMask=%#lx mode=%d start=%ld finish=%ld)",
-            levelName, (unsigned long)g_srFoundMask, g_srMode, (long)g_srStartCount, (long)g_srFinishCount);
-    }
+    RunScriptScanCycle(SCRIPT_FAM_SR, obj, levelName, 0, false);
 }
-
 
 // ==================== BASE SPEED DEMONS 23/24/25/27 (IN-MEMORY F16 UN-GATING) ====================
 // PC base scripts (bigfile.000): Xibalba finish 15545 (entry#6282) + starts 13911/13910;
@@ -5408,16 +5299,6 @@ static void OnSpeedDemonOp65(DWORD operandAddr) {
     }
 }
 
-static bool MatchSdSig(const unsigned char* p, const SdSigInfo& sig) {
-    for (int i = 0; i < sig.len; ++i) {
-        if (!sig.mask[i]) continue;
-        DWORD v;
-        memcpy(&v, p + i * 4, 4);
-        if (v != sig.words[i]) return false;
-    }
-    return true;
-}
-
 static void AddSdFinish(DWORD checkAddr, int ach) {
     LONG n = InterlockedCompareExchange(&g_sdFinishCount, 0, 0);
     if (n > SD_MAX_COPIES) n = SD_MAX_COPIES;
@@ -5438,59 +5319,6 @@ static void AddSdStart(DWORD clockAddr, int kind) {
     InterlockedExchange(&g_sdStartCount, n + 1);
 }
 
-static void ScanSpeedDemonTargets() {
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    DWORD addr = (DWORD)(uintptr_t)si.lpMinimumApplicationAddress;
-    DWORD maxAddr = (DWORD)(uintptr_t)si.lpMaximumApplicationAddress;
-    int maxLen = 0;
-    for (int k = 0; k < 7; ++k) if (kSdSigs[k].len > maxLen) maxLen = kSdSigs[k].len;
-    while (addr < maxAddr) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQuery((const void*)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
-        DWORD base = (DWORD)(uintptr_t)mbi.BaseAddress;
-        DWORD size = (DWORD)mbi.RegionSize;
-        bool readable = (mbi.State == MEM_COMMIT) && (mbi.Type == MEM_PRIVATE) &&
-            !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-        if (readable && size >= (DWORD)(maxLen * 4 + 0x200)) {
-            const unsigned char* p = (const unsigned char*)mbi.BaseAddress;
-            size_t limit = (size_t)size - (size_t)(maxLen * 4 + 0x200);
-            __try {
-                for (size_t off = 0; off <= limit; off += 4) {
-                    const unsigned char* q = p + off;
-                    for (int k = 0; k < 7; ++k) {
-                        const SdSigInfo& sig = kSdSigs[k];
-                        if (!MatchSdSig(q, sig)) continue;
-                        DWORD guard = 0, ins = 0;
-                        if (!SafeRead(q + sig.guardOff, &guard, 4)) continue;
-                        if (guard != sig.guardOld && guard != 0x64000000u) continue;
-                        if (!SafeRead(q + sig.probeOff - 4, &ins, 4) || ins != 0x65000000u) continue;
-                        DWORD codeAddr = (DWORD)(uintptr_t)q;
-                        if (guard == sig.guardOld) {
-                            PatchDword((void*)(q + sig.guardOff), 0x64000000u);
-                            DWORD after = 0;
-                            SafeRead(q + sig.guardOff, &after, 4);
-                            Log("base speedrun: found %s copy at %p; guard %s (%#lx -> %#lx, mode=%d)",
-                                sig.name, (void*)(uintptr_t)codeAddr, (after == 0x64000000u) ? "patched" : "PATCH FAILED",
-                                (unsigned long)guard, (unsigned long)after, g_sdMode);
-                            if (after != 0x64000000u) continue;
-                        }
-                        if (sig.isFinish) AddSdFinish(codeAddr + sig.probeOff, sig.achId);
-                        else AddSdStart(codeAddr + sig.probeOff, sig.kindBit);
-                        g_sdFoundMask |= (1u << sig.kindBit);
-                    }
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                // region changed while scanning; skip it
-            }
-        }
-        DWORD next = base + size;
-        if (next <= addr) break;
-        addr = next;
-    }
-}
-
 static DWORD SdExpectedMask(const char* levelName) {
     if (!levelName || !levelName[0]) return 0;
     if (ContainsNoCase(levelName, "ballcourt")) return 0x7u;   // l4_ballcourt: Xibalba start A/B + finish
@@ -5501,38 +5329,8 @@ static DWORD SdExpectedMask(const char* levelName) {
 
 static void UpdateSpeedDemonTargets(DWORD obj, const char* levelName) {
     if (g_sdMode <= 0 || !levelName || !levelName[0]) return;
-    if (strcmp(levelName, g_sdScanLevel) != 0 || obj != g_sdScanObj) {
-        strcpy_s(g_sdScanLevel, sizeof(g_sdScanLevel), levelName);
-        g_sdScanObj = obj;
-        InterlockedExchange(&g_sdFinishCount, 0);
-        InterlockedExchange(&g_sdStartCount, 0);
-        g_sdFoundMask = 0;
-        g_sdLastScanTick = 0;
-        g_sdScanAttempts = 0;
-        g_sdLoggedMissing = false;
-    }
-    DWORD want = SdExpectedMask(levelName);
-    if (!want) return;
-    if ((g_sdFoundMask & want) == want) return;
-    if (g_sdScanAttempts >= 15) return;
-    DWORD now = GetTickCount();
-    if (g_sdLastScanTick && (DWORD)(now - g_sdLastScanTick) < 2000) return;
-    g_sdLastScanTick = now;
-    ++g_sdScanAttempts;
-    ScanSpeedDemonTargets();
-    if ((g_sdFoundMask & want) != want) {
-        if (!g_sdLoggedMissing) {
-            g_sdLoggedMissing = true;
-            Log("base speedrun: target scripts not all found yet in %s (attempt=%d foundMask=%#lx want=%#lx mode=%d; will rescan)",
-                levelName, g_sdScanAttempts, (unsigned long)g_sdFoundMask, (unsigned long)want, g_sdMode);
-        }
-    } else {
-        Log("base speedrun: targets ready in %s (attempt=%d foundMask=%#lx want=%#lx finish=%ld start=%ld mode=%d)",
-            levelName, g_sdScanAttempts, (unsigned long)g_sdFoundMask, (unsigned long)want,
-            (long)g_sdFinishCount, (long)g_sdStartCount, g_sdMode);
-    }
+    RunScriptScanCycle(SCRIPT_FAM_SD, obj, levelName, 0, false);
 }
-
 
 // ==================== SWAN DIVER 14/17/18 (IN-MEMORY F16 UN-GATING) ====================
 // PC bigfile.000 triggerplane_swandive scripts:
@@ -5727,16 +5525,6 @@ static void OnSwanOp65(DWORD operandAddr) {
     }
 }
 
-static bool MatchSwSig(const unsigned char* p, const SwSigInfo& sig) {
-    for (int i = 0; i < sig.len; ++i) {
-        if (!sig.mask[i]) continue;
-        DWORD v;
-        memcpy(&v, p + i * 4, 4);
-        if (v != sig.words[i]) return false;
-    }
-    return true;
-}
-
 static void AddSwSet(DWORD setAddr, int kind, int spot) {
     LONG n = InterlockedCompareExchange(&g_swSetCount, 0, 0);
     if (n > SW_MAX_COPIES) n = SW_MAX_COPIES;
@@ -5746,98 +5534,6 @@ static void AddSwSet(DWORD setAddr, int kind, int spot) {
     g_swSetKind[n] = (BYTE)kind;
     g_swSetSpot[n] = (BYTE)spot;
     InterlockedExchange(&g_swSetCount, n + 1);
-}
-
-static void ScanSwanTargets() {
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    DWORD addr = (DWORD)(uintptr_t)si.lpMinimumApplicationAddress;
-    DWORD maxAddr = (DWORD)(uintptr_t)si.lpMaximumApplicationAddress;
-    int maxLen = 36;
-    while (addr < maxAddr) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (VirtualQuery((const void*)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
-        DWORD base = (DWORD)(uintptr_t)mbi.BaseAddress;
-        DWORD size = (DWORD)mbi.RegionSize;
-        bool readable = (mbi.State == MEM_COMMIT) && (mbi.Type == MEM_PRIVATE) &&
-            !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-            (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-        if (readable && size >= (DWORD)(maxLen * 4 + 0x200)) {
-            const unsigned char* p = (const unsigned char*)mbi.BaseAddress;
-            size_t limit = (size_t)size - (size_t)(maxLen * 4 + 0x200);
-            __try {
-                for (size_t off = 0; off <= limit; off += 4) {
-                    const unsigned char* q = p + off;
-                    for (int k = 0; k < 3; ++k) {
-                        const SwSigInfo& sig = kSwSigs[k];
-                        if (!MatchSwSig(q, sig)) continue;
-                        DWORD guard = 0, setIns = 0, stickyIns = 0;
-                        if (!SafeRead(q + sig.guardOff, &guard, 4)) continue;
-                        if (guard != sig.guardOld && guard != 0x64000000u) continue;
-                        if (!SafeRead(q + sig.setOff - 4, &setIns, 4) || setIns != 0x65000000u) continue;
-                        if (!SafeRead(q + sig.setOff - 8, &stickyIns, 4)) continue;
-                        if (stickyIns != 0x140000b8u && stickyIns != 0x140000d4u && stickyIns != 0x140000f0u) continue;
-                        DWORD codeAddr = (DWORD)(uintptr_t)q;
-                        int kind = sig.kindBit;
-                        int foundBit = kind;
-                        int spot = (kind == 0) ? 0 : (kind == 1 ? 1 : (stickyIns == 0x140000f0u ? 2 : 1));
-                        const char* nm = sig.name;
-                        if (kind == 2) {
-                            if (stickyIns == 0x140000b8u) { nm = "Ship right swan trigger (7746)"; kind = 3; foundBit = 3; }
-                            else if (stickyIns == 0x140000f0u) { nm = "Cliff swan trigger (11224)"; kind = 2; foundBit = 2; }
-                            else { nm = "unexpected swan trigger"; }
-                        }
-                        // entry-kind for diag diving arg: kind 3 (Ship right) uses 0x18 same as cliff
-                        int entryKind = (kind == 3) ? 2 : kind;
-                        if (guard == sig.guardOld) {
-                            PatchDword((void*)(q + sig.guardOff), 0x64000000u);
-                            DWORD after = 0;
-                            SafeRead(q + sig.guardOff, &after, 4);
-                            Log("swan diver: found %s copy at %p; guard %s (%#lx -> %#lx, mode=%d)",
-                                nm, (void*)(uintptr_t)codeAddr, (after == 0x64000000u) ? "patched" : "PATCH FAILED",
-                                (unsigned long)guard, (unsigned long)after, g_swMode);
-                            if (after != 0x64000000u) continue;
-                        }
-                        // v0.8.20: never patch the op64 diving-check guard.  Its old
-                        // value stays live so only the script's own diving member
-                        // can pass the success check (SwanDiverProxy counts verified
-                        // spots only; it does not bypass this check).
-                        AddSwSet(codeAddr + sig.setOff, entryKind, spot);
-                        AddSwEntry(codeAddr + 0x1c, (kind == 3) ? 2 : kind, spot);
-                        g_swFoundMask |= (1u << foundBit);
-                    }
-                    // v0.8.22: Kraken start triggerplane (4715); only its f16
-                    // guard is patched, never its own diving-check guard.
-                    {
-                        const SwSigInfo& sig = kSwKrakenStartSig;
-                        if (MatchSwSig(q, sig)) {
-                            DWORD guard = 0;
-                            if (SafeRead(q + sig.guardOff, &guard, 4) &&
-                                (guard == sig.guardOld || guard == 0x64000000u)) {
-                                DWORD codeAddr = (DWORD)(uintptr_t)q;
-                                bool patched = true;
-                                if (guard == sig.guardOld) {
-                                    PatchDword((void*)(q + sig.guardOff), 0x64000000u);
-                                    DWORD after = 0;
-                                    SafeRead(q + sig.guardOff, &after, 4);
-                                    patched = (after == 0x64000000u);
-                                    Log("swan diver: found %s copy at %p; f16 guard %s (%#lx -> %#lx, mode=%d)",
-                                        sig.name, (void*)(uintptr_t)codeAddr, patched ? "patched" : "PATCH FAILED",
-                                        (unsigned long)guard, (unsigned long)after, g_swMode);
-                                }
-                                if (patched) g_swFoundMask |= kSwKrakenStartFoundBit;
-                            }
-                        }
-                    }
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                // region changed while scanning; skip it
-            }
-        }
-        DWORD next = base + size;
-        if (next <= addr) break;
-        addr = next;
-    }
 }
 
 static DWORD SwExpectedMask(const char* levelName) {
@@ -5850,35 +5546,7 @@ static DWORD SwExpectedMask(const char* levelName) {
 
 static void UpdateSwanTargets(DWORD obj, const char* levelName) {
     if (g_swMode <= 0 || !levelName || !levelName[0]) return;
-    if (strcmp(levelName, g_swScanLevel) != 0 || obj != g_swScanObj) {
-        strcpy_s(g_swScanLevel, sizeof(g_swScanLevel), levelName);
-        g_swScanObj = obj;
-        InterlockedExchange(&g_swSetCount, 0);
-        InterlockedExchange(&g_swEntryCount, 0);
-        g_swFoundMask = 0;
-        g_swLastScanTick = 0;
-        g_swScanAttempts = 0;
-        g_swLoggedMissing = false;
-    }
-    DWORD want = SwExpectedMask(levelName);
-    if (!want) return;
-    if ((g_swFoundMask & want) == want) return;
-    DWORD now = GetTickCount();
-    DWORD interval = (g_swScanAttempts < 15) ? 2000u : 5000u;
-    if (g_swLastScanTick && (DWORD)(now - g_swLastScanTick) < interval) return;
-    g_swLastScanTick = now;
-    ++g_swScanAttempts;
-    ScanSwanTargets();
-    if ((g_swFoundMask & want) != want) {
-        if (!g_swLoggedMissing) {
-            g_swLoggedMissing = true;
-            Log("swan diver: target scripts not all found yet in %s (attempt=%d foundMask=%#lx want=%#lx mode=%d; will rescan)",
-                levelName, g_swScanAttempts, (unsigned long)g_swFoundMask, (unsigned long)want, g_swMode);
-        }
-    } else {
-        Log("swan diver: targets ready in %s (attempt=%d foundMask=%#lx want=%#lx count=%ld mode=%d)",
-            levelName, g_swScanAttempts, (unsigned long)g_swFoundMask, (unsigned long)want, (long)g_swSetCount, g_swMode);
-    }
+    RunScriptScanCycle(SCRIPT_FAM_SW, obj, levelName, 0, false);
 }
 
 // ==================== PROLOGUE / CHAPTER FINALE SCRIPTS 1/40-46 (v0.8.19) ====================
@@ -5953,92 +5621,677 @@ static DWORD g_chLastScanTick = 0;
 static int g_chScanAttempts = 0;
 static DWORD g_chLoggedFoundMask = 0;
 
-static bool MatchChSig(const unsigned char* p, const ChSigInfo& sig) {
-    // Check the most selective words first: the achievement call op word
-    // 0x65000000 (present in every signature) and the print operand word
-    // 0x0f0002xx, then all remaining masked words.
-    bool sawCall = false;
-    for (int i = 0; i < sig.len; ++i) {
-        if (!sig.mask[i] || sig.words[i] != 0x65000000u) continue;
+static void UpdateChapterTargets(DWORD obj, const char* levelName) {
+    if (!g_chapters || !levelName || !levelName[0]) return;
+    RunScriptScanCycle(SCRIPT_FAM_CH, obj, levelName, 0, false);
+}
+
+// ==================== UNIFIED SCRIPT SCAN ENGINE IMPLEMENTATION (v0.8.37) ====================
+enum ScriptPatternFamily {
+    SCRIPT_PAT_HINT = 0,
+    SCRIPT_PAT_SR,
+    SCRIPT_PAT_SD,
+    SCRIPT_PAT_SW,
+    SCRIPT_PAT_CH
+};
+
+struct ScriptPattern {
+    int family;
+    int localIdx;
+    const DWORD* words;
+    const BYTE* mask; // nullptr means all words must match
+    int len;
+    int anchorIdx;
+    DWORD anchorVal;
+};
+
+struct ScriptScanHit {
+    int patternIdx;
+    DWORD codeAddr;
+    DWORD guard;
+    DWORD operand1;
+    DWORD operand2;
+    DWORD stickyInsn;
+};
+
+struct ScriptScanPlan {
+    DWORD familyMask;
+    DWORD patternMask;
+    bool scan;
+    bool hintScanned;
+    bool srScanned;
+    bool sdScanned;
+    bool swScanned;
+    bool chScanned;
+    char levelName[64];
+    DWORD srWant;
+    DWORD sdWant;
+    DWORD swWant;
+    DWORD chWant;
+    int sdAttempt;
+    int swAttempt;
+    int chAttempt;
+};
+
+static ScriptPattern g_scriptPatterns[SCRIPT_SCAN_PATTERN_COUNT];
+static int g_scriptPatternCount = 0;
+static volatile LONG g_scriptPatternCatalogState = 0; // 0 uninit, 1 building, 2 ready
+static volatile LONG g_scriptScanPassCount = 0;
+static void (*g_scriptScanMidPassHook)(void) = nullptr; // offline test observer; null in game
+
+static const int kScriptAnchorIdx[SCRIPT_SCAN_PATTERN_COUNT] = {
+    12,                          // hint 23101 func3 (0x03000021)
+    13, 15, 10, 2, 20,           // speedrun: start_ref, start_rop, fin_ref, fin_ref_alt, fin_rop
+    10, 11, 27, 2, 2, 12, 8,     // speed demons: XibA, XibB, XibFin, ValgStart, ValgFin, ValhStart, ValhFin
+    15, 15, 15, 15,              // swan: Kraken, ShipL, ShipR/Cliff, Kraken start
+    7, 7, 7, 17, 7, 7, 7, 6, 17  // chapter: Prologue, Med, Thai, Croft, Mexico, Jan, AndamanA, AndamanB, Arctic
+};
+
+static inline DWORD ScriptAnchorHash(DWORD v) {
+    DWORD h = v * 2654435761u;
+    h ^= h >> 16;
+    return h;
+}
+
+static bool MatchScriptPattern(const unsigned char* q, const ScriptPattern& pat) {
+    for (int i = 0; i < pat.len; ++i) {
+        if (pat.mask && !pat.mask[i]) continue;
         DWORD v;
-        memcpy(&v, p + i * 4, 4);
-        if (v != 0x65000000u) return false;
-        sawCall = true;
-    }
-    if (!sawCall) return false;
-    for (int i = 0; i < sig.len; ++i) {
-        DWORD w = sig.words[i];
-        if (!sig.mask[i] || (w & 0xffff0000u) != 0x0f000000u) continue;
-        DWORD v;
-        memcpy(&v, p + i * 4, 4);
-        if (v != w) return false;
-    }
-    for (int i = 0; i < sig.len; ++i) {
-        if (!sig.mask[i]) continue;
-        DWORD w = sig.words[i];
-        if (w == 0x65000000u || (w & 0xffff0000u) == 0x0f000000u) continue;
-        DWORD v;
-        memcpy(&v, p + i * 4, 4);
-        if (v != w) return false;
+        memcpy(&v, q + i * 4, 4);
+        if (v != pat.words[i]) return false;
     }
     return true;
 }
 
-static bool TryPatchChSigAt(unsigned char* q, const ChSigInfo& sig, int sigIdx) {
-    DWORD guard = 0;
-    if (!SafeRead(q + sig.guardOff, &guard, 4)) return false;
-    if (guard != sig.guardOld && guard != 0x64000000u) return false;
-    if (guard == sig.guardOld) {
-        PatchDword(q + sig.guardOff, 0x64000000u);
-        DWORD after = 0;
-        SafeRead(q + sig.guardOff, &after, 4);
-        Log("chapter: found %s copy at %p; guard %s (%#lx -> %#lx)",
-            sig.name, (void*)q, (after == 0x64000000u) ? "patched" : "PATCH FAILED",
-            (unsigned long)guard, (unsigned long)after);
-        if (after != 0x64000000u) return false;
+static void AddScriptPattern(int family, int localIdx, const DWORD* words, const BYTE* mask, int len) {
+    int i = g_scriptPatternCount;
+    if (i >= SCRIPT_SCAN_PATTERN_COUNT) return;
+    int ai = kScriptAnchorIdx[i];
+    if (ai < 0 || ai >= len || (mask && !mask[ai])) {
+        ai = 0;
+        while (ai < len && mask && !mask[ai]) ++ai;
+        if (ai >= len) ai = 0;
     }
-    g_chFoundMask |= (1u << sigIdx);
-    return true;
+    ScriptPattern& p = g_scriptPatterns[i];
+    p.family = family;
+    p.localIdx = localIdx;
+    p.words = words;
+    p.mask = mask;
+    p.len = len;
+    p.anchorIdx = ai;
+    p.anchorVal = words[ai];
+    g_scriptPatternCount = i + 1;
 }
 
-static int ScanChBuffer(unsigned char* p, size_t size) {
-    int maxLen = 0;
-    for (int k = 0; k < CH_SIG_COUNT; ++k) if (kChSigs[k].len > maxLen) maxLen = kChSigs[k].len;
-    if (!p || size < (size_t)(maxLen * 4)) return 0;
-    int hits = 0;
-    size_t limit = size - (size_t)(maxLen * 4);
-    for (size_t off = 0; off <= limit; off += 4) {
-        const unsigned char* q = p + off;
-        for (int k = 0; k < CH_SIG_COUNT; ++k) {
-            const ChSigInfo& sig = kChSigs[k];
-            if (!MatchChSig(q, sig)) continue;
-            if (TryPatchChSigAt((unsigned char*)q, sig, k)) ++hits;
+static void EnsureScriptPatternCatalog() {
+    for (;;) {
+        LONG st = InterlockedCompareExchange(&g_scriptPatternCatalogState, 0, 0);
+        if (st == 2) return;
+        if (st == 0) {
+            if (InterlockedCompareExchange(&g_scriptPatternCatalogState, 1, 0) == 0) {
+                memset(g_scriptPatterns, 0, sizeof(g_scriptPatterns));
+                g_scriptPatternCount = 0;
+                AddScriptPattern(SCRIPT_PAT_HINT, 0, kHint11Func3Sig, nullptr, 15);
+                for (int k = 0; k < 5; ++k)
+                    AddScriptPattern(SCRIPT_PAT_SR, k, kSrSigs[k].words, kSrSigs[k].mask, kSrSigs[k].len);
+                for (int k = 0; k < 7; ++k)
+                    AddScriptPattern(SCRIPT_PAT_SD, k, kSdSigs[k].words, kSdSigs[k].mask, kSdSigs[k].len);
+                for (int k = 0; k < 3; ++k)
+                    AddScriptPattern(SCRIPT_PAT_SW, k, kSwSigs[k].words, kSwSigs[k].mask, kSwSigs[k].len);
+                AddScriptPattern(SCRIPT_PAT_SW, 3, kSwKrakenStartSig.words, kSwKrakenStartSig.mask, kSwKrakenStartSig.len);
+                for (int k = 0; k < CH_SIG_COUNT; ++k)
+                    AddScriptPattern(SCRIPT_PAT_CH, k, kChSigs[k].words, kChSigs[k].mask, kChSigs[k].len);
+                InterlockedExchange(&g_scriptPatternCatalogState, 2);
+                return;
+            }
+        } else {
+            Sleep(0);
         }
     }
-    return hits;
 }
 
-static void ScanChapterTargets() {
+static bool ValidateScriptPatternHit(int patternIdx, const unsigned char* q, ScriptScanHit* hit) {
+    const ScriptPattern& pat = g_scriptPatterns[patternIdx];
+    DWORD codeAddr = (DWORD)(uintptr_t)q;
+    hit->patternIdx = patternIdx;
+    hit->codeAddr = codeAddr;
+    switch (pat.family) {
+    case SCRIPT_PAT_HINT: {
+        DWORD operandAddr = codeAddr + kHint11SigToOperand;
+        DWORD operandAddr12 = codeAddr + kHint12OperandOff;
+        DWORD opcodeWord = 0, opcodeWord12 = 0;
+        if (!SafeRead((const void*)(uintptr_t)(operandAddr - 4), &opcodeWord, 4) ||
+            opcodeWord != 0x65000000) return false;
+        if (!SafeRead((const void*)(uintptr_t)(operandAddr12 - 4), &opcodeWord12, 4) ||
+            opcodeWord12 != 0x65000000) return false;
+        hit->operand1 = operandAddr;
+        hit->operand2 = operandAddr12;
+        return true;
+    }
+    case SCRIPT_PAT_SR: {
+        const SrSigInfo& sig = kSrSigs[pat.localIdx];
+        DWORD guard = 0, ins = 0;
+        if (!SafeRead(q + sig.guardOff, &guard, 4)) return false;
+        if (guard != sig.guardOld && guard != 0x64000000u) return false;
+        if (sig.isFinish) {
+            if (!SafeRead(q + sig.successPrintOff - 4, &ins, 4) || ins != 0x66000000u) return false;
+            if (!SafeRead(q + sig.checkOff - 4, &ins, 4) || ins != 0x65000000u) return false;
+        } else {
+            if (!SafeRead(q + sig.startPrintOff - 4, &ins, 4) || ins != 0x66000000u) return false;
+        }
+        hit->guard = guard;
+        return true;
+    }
+    case SCRIPT_PAT_SD: {
+        const SdSigInfo& sig = kSdSigs[pat.localIdx];
+        DWORD guard = 0, ins = 0;
+        if (!SafeRead(q + sig.guardOff, &guard, 4)) return false;
+        if (guard != sig.guardOld && guard != 0x64000000u) return false;
+        if (!SafeRead(q + sig.probeOff - 4, &ins, 4) || ins != 0x65000000u) return false;
+        hit->guard = guard;
+        return true;
+    }
+    case SCRIPT_PAT_SW: {
+        if (pat.localIdx == 3) {
+            const SwSigInfo& sig = kSwKrakenStartSig;
+            DWORD guard = 0;
+            if (!SafeRead(q + sig.guardOff, &guard, 4)) return false;
+            if (guard != sig.guardOld && guard != 0x64000000u) return false;
+            hit->guard = guard;
+            return true;
+        }
+        const SwSigInfo& sig = kSwSigs[pat.localIdx];
+        DWORD guard = 0, setIns = 0, stickyIns = 0;
+        if (!SafeRead(q + sig.guardOff, &guard, 4)) return false;
+        if (guard != sig.guardOld && guard != 0x64000000u) return false;
+        if (!SafeRead(q + sig.setOff - 4, &setIns, 4) || setIns != 0x65000000u) return false;
+        if (!SafeRead(q + sig.setOff - 8, &stickyIns, 4)) return false;
+        if (stickyIns != 0x140000b8u && stickyIns != 0x140000d4u && stickyIns != 0x140000f0u) return false;
+        hit->guard = guard;
+        hit->stickyInsn = stickyIns;
+        return true;
+    }
+    case SCRIPT_PAT_CH: {
+        const ChSigInfo& sig = kChSigs[pat.localIdx];
+        DWORD guard = 0;
+        if (!SafeRead(q + sig.guardOff, &guard, 4)) return false;
+        if (guard != sig.guardOld && guard != 0x64000000u) return false;
+        hit->guard = guard;
+        return true;
+    }
+    }
+    return false;
+}
+
+static DWORD ChapterExpectedMask(const char* levelName) {
+    switch (LevelPrefix(levelName)) {
+    case 1: return 1u << 1;                          // l1: Mediterranean finale (6003)
+    case 2: return 1u << 2;                          // l2: Thailand finale (9515)
+    case 3: return (1u << 0) | (1u << 3);            // l3: Prologue (11568) + Croft Manor (11393)
+    case 4: return 1u << 4;                          // l4: Mexico finale (13923)
+    case 5: return 1u << 5;                          // l5: Jan Mayen finale (16274)
+    case 6: return (1u << 6) | (1u << 7);            // l6: Andaman finale A (7017) or B (17834 f1)
+    case 7: return 1u << 8;                          // l7: Arctic Sea finale (18497)
+    default: return 0;
+    }
+}
+
+static bool ChapterExpectedDone(DWORD found, DWORD want) {
+    if (!want) return true;
+    if (want == ((1u << 6) | (1u << 7))) return (found & want) != 0u;
+    return (found & want) == want;
+}
+
+static void ScanPatternRegion(const unsigned char* p, size_t size, DWORD patternMask,
+                              ScriptScanHit* hits, int maxHits, int* hitCount) {
+    EnsureScriptPatternCatalog();
+    int maxLen = 0;
+    for (int i = 0; i < SCRIPT_SCAN_PATTERN_COUNT; ++i) {
+        if (!(patternMask & (1u << i))) continue;
+        if (g_scriptPatterns[i].len > maxLen) maxLen = g_scriptPatterns[i].len;
+    }
+    if (!p || maxLen == 0) return;
+    size_t need = (size_t)maxLen * 4;
+    if (patternMask & SCRIPT_SCAN_MASK_HINT) { if (need < 0x400u) need = 0x400u; }
+    if (patternMask & SCRIPT_SCAN_MASK_SR_ALL) {
+        int m = 0;
+        for (int k = 0; k < 5; ++k) if (kSrSigs[k].len > m) m = kSrSigs[k].len;
+        size_t n = (size_t)m * 4 + 0x200u;
+        if (need < n) need = n;
+    }
+    if (patternMask & SCRIPT_SCAN_MASK_SD_ALL) {
+        int m = 0;
+        for (int k = 0; k < 7; ++k) if (kSdSigs[k].len > m) m = kSdSigs[k].len;
+        size_t n = (size_t)m * 4 + 0x200u;
+        if (need < n) need = n;
+    }
+    if (patternMask & SCRIPT_SCAN_MASK_SW_ALL) {
+        int m = kSwKrakenStartSig.len;
+        for (int k = 0; k < 3; ++k) if (kSwSigs[k].len > m) m = kSwSigs[k].len;
+        size_t n = (size_t)m * 4 + 0x200u;
+        if (need < n) need = n;
+    }
+    if (patternMask & SCRIPT_SCAN_MASK_CH_ALL) {
+        int m = 0;
+        for (int k = 0; k < CH_SIG_COUNT; ++k) if (kChSigs[k].len > m) m = kChSigs[k].len;
+        size_t n = (size_t)m * 4;
+        if (need < n) need = n;
+    }
+    if (size < need) return;
+    size_t limit = size - need;
+    int anchorHead[SCRIPT_ANCHOR_BUCKETS];
+    int anchorNext[SCRIPT_SCAN_PATTERN_COUNT];
+    DWORD bloom[4] = {0, 0, 0, 0};
+    memset(anchorHead, 0xFF, sizeof(anchorHead));
+    memset(anchorNext, 0xFF, sizeof(anchorNext));
+    for (int i = 0; i < SCRIPT_SCAN_PATTERN_COUNT; ++i) {
+        if (!(patternMask & (1u << i))) continue;
+        const ScriptPattern& pat = g_scriptPatterns[i];
+        DWORD h = ScriptAnchorHash(pat.anchorVal);
+        unsigned bi = h & 127u;
+        bloom[bi >> 5] |= 1u << (bi & 31u);
+        int bucket = (int)((h >> 7) & (SCRIPT_ANCHOR_BUCKETS - 1));
+        anchorNext[i] = anchorHead[bucket];
+        anchorHead[bucket] = i;
+    }
+    __try {
+        for (size_t off = 0; off <= limit; off += 4) {
+            DWORD v;
+            memcpy(&v, p + off, 4);
+            DWORD h = ScriptAnchorHash(v);
+            unsigned bi = h & 127u;
+            if (!((bloom[bi >> 5] >> (bi & 31u)) & 1u)) continue;
+            int bucket = (int)((h >> 7) & (SCRIPT_ANCHOR_BUCKETS - 1));
+            for (int pi = anchorHead[bucket]; pi >= 0; pi = anchorNext[pi]) {
+                const ScriptPattern& pat = g_scriptPatterns[pi];
+                if (pat.anchorVal != v) continue;
+                size_t aoff = (size_t)pat.anchorIdx * 4;
+                if (off < aoff) continue;
+                const unsigned char* q = p + (off - aoff);
+                if (!MatchScriptPattern(q, pat)) continue;
+                ScriptScanHit hit;
+                memset(&hit, 0, sizeof(hit));
+                hit.patternIdx = pi;
+                if (!ValidateScriptPatternHit(pi, q, &hit)) continue;
+                if (hits && hitCount) {
+                    if (*hitCount < maxHits) hits[(*hitCount)++] = hit;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // region changed while scanning; skip it
+    }
+}
+
+static void PrepareScriptScans(ScriptScanPlan* plan, DWORD obj) {
+    const char* levelName = plan->levelName;
+    bool haveLevel = (levelName && levelName[0]);
+    if (plan->familyMask & SCRIPT_FAM_HINT) {
+        if (haveLevel) {
+            if (strcmp(levelName, g_hintScanLevel) != 0) {
+                strcpy_s(g_hintScanLevel, sizeof(g_hintScanLevel), levelName);
+                InterlockedExchange(&g_hintTargetCount, 0);
+                g_hintLastScanTick = 0;
+            }
+            if (_strnicmp(levelName, "dlc_yggdrasil", 13) == 0 &&
+                InterlockedCompareExchange(&g_hintTargetCount, 0, 0) <= 0) {
+                DWORD now = GetTickCount();
+                if (!g_hintLastScanTick || (DWORD)(now - g_hintLastScanTick) >= 2000u) {
+                    g_hintLastScanTick = now;
+                    plan->scan = true;
+                    plan->hintScanned = true;
+                    plan->patternMask |= SCRIPT_SCAN_MASK_HINT;
+                }
+            }
+        }
+    }
+    if (plan->familyMask & SCRIPT_FAM_SR) {
+        if (g_srMode > 0 && haveLevel) {
+            if (strcmp(levelName, g_srScanLevel) != 0 || obj != g_srScanObj) {
+                strcpy_s(g_srScanLevel, sizeof(g_srScanLevel), levelName);
+                g_srScanObj = obj;
+                InterlockedExchange(&g_srFinishCount, 0);
+                InterlockedExchange(&g_srStartCount, 0);
+                g_srFoundMask = 0;
+                g_srLastScanTick = 0;
+                g_srLoggedMissing = false;
+            }
+            DWORD want = SpeedRunExpectedMask(levelName);
+            if (want && (g_srFoundMask & want) != want) {
+                DWORD now = GetTickCount();
+                if (!g_srLastScanTick || (DWORD)(now - g_srLastScanTick) >= 2000u) {
+                    g_srLastScanTick = now;
+                    plan->scan = true;
+                    plan->srScanned = true;
+                    plan->srWant = want;
+                    for (int k = 0; k < 5; ++k) {
+                        if (want & (1u << kSrSigs[k].kindBit))
+                            plan->patternMask |= 1u << (SCRIPT_SCAN_SR_BASE + k);
+                    }
+                }
+            }
+        }
+    }
+    if (plan->familyMask & SCRIPT_FAM_SD) {
+        if (g_sdMode > 0 && haveLevel) {
+            if (strcmp(levelName, g_sdScanLevel) != 0 || obj != g_sdScanObj) {
+                strcpy_s(g_sdScanLevel, sizeof(g_sdScanLevel), levelName);
+                g_sdScanObj = obj;
+                InterlockedExchange(&g_sdFinishCount, 0);
+                InterlockedExchange(&g_sdStartCount, 0);
+                g_sdFoundMask = 0;
+                g_sdLastScanTick = 0;
+                g_sdScanAttempts = 0;
+                g_sdLoggedMissing = false;
+            }
+            DWORD want = SdExpectedMask(levelName);
+            if (want && (g_sdFoundMask & want) != want && g_sdScanAttempts < 15) {
+                DWORD now = GetTickCount();
+                if (!g_sdLastScanTick || (DWORD)(now - g_sdLastScanTick) >= 2000u) {
+                    g_sdLastScanTick = now;
+                    ++g_sdScanAttempts;
+                    plan->scan = true;
+                    plan->sdScanned = true;
+                    plan->sdWant = want;
+                    plan->sdAttempt = g_sdScanAttempts;
+                    plan->patternMask |= SCRIPT_SCAN_MASK_SD_ALL;
+                }
+            }
+        }
+    }
+    if (plan->familyMask & SCRIPT_FAM_SW) {
+        if (g_swMode > 0 && haveLevel) {
+            if (strcmp(levelName, g_swScanLevel) != 0 || obj != g_swScanObj) {
+                strcpy_s(g_swScanLevel, sizeof(g_swScanLevel), levelName);
+                g_swScanObj = obj;
+                InterlockedExchange(&g_swSetCount, 0);
+                InterlockedExchange(&g_swEntryCount, 0);
+                g_swFoundMask = 0;
+                g_swLastScanTick = 0;
+                g_swScanAttempts = 0;
+                g_swLoggedMissing = false;
+            }
+            DWORD want = SwExpectedMask(levelName);
+            if (want && (g_swFoundMask & want) != want) {
+                DWORD now = GetTickCount();
+                DWORD interval = (g_swScanAttempts < 15) ? 2000u : 5000u;
+                if (!g_swLastScanTick || (DWORD)(now - g_swLastScanTick) >= interval) {
+                    g_swLastScanTick = now;
+                    ++g_swScanAttempts;
+                    plan->scan = true;
+                    plan->swScanned = true;
+                    plan->swWant = want;
+                    plan->swAttempt = g_swScanAttempts;
+                    plan->patternMask |= SCRIPT_SCAN_MASK_SW_ALL;
+                }
+            }
+        }
+    }
+    if (plan->familyMask & SCRIPT_FAM_CH) {
+        if (g_chapters && haveLevel) {
+            if (strcmp(levelName, g_chScanLevel) != 0 || obj != g_chScanObj) {
+                strcpy_s(g_chScanLevel, sizeof(g_chScanLevel), levelName);
+                g_chScanObj = obj;
+                g_chFoundMask = 0;
+                g_chLoggedFoundMask = 0;
+                g_chLastScanTick = 0;
+                g_chScanAttempts = 0;
+            }
+            DWORD want = ChapterExpectedMask(levelName);
+            if (want) {
+                bool done = ChapterExpectedDone(g_chFoundMask, want);
+                bool forced = (g_chLastScanTick == 0);
+                if (!done || forced) {
+                    DWORD now = GetTickCount();
+                    DWORD interval = (g_chScanAttempts < 15) ? 2000u : 5000u;
+                    if (!g_chLastScanTick || (DWORD)(now - g_chLastScanTick) >= interval) {
+                        g_chLastScanTick = now;
+                        ++g_chScanAttempts;
+                        plan->scan = true;
+                        plan->chScanned = true;
+                        plan->chWant = want;
+                        plan->chAttempt = g_chScanAttempts;
+                        plan->patternMask |= SCRIPT_SCAN_MASK_CH_ALL;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void ApplyScanHits(const ScriptScanPlan* plan, const ScriptScanHit* hits, int hitCount) {
+    if (!plan) return;
+    if (!hits || hitCount <= 0) {
+        if (plan->hintScanned) InterlockedExchange(&g_hintTargetCount, 0);
+        return;
+    }
+    if (plan->hintScanned) {
+        DWORD found11[8] = {0};
+        DWORD found12[8] = {0};
+        int nf = 0;
+        for (int h = 0; h < hitCount && nf < 8; ++h) {
+            const ScriptPattern& pat = g_scriptPatterns[hits[h].patternIdx];
+            if (pat.family != SCRIPT_PAT_HINT) continue;
+            found11[nf] = hits[h].operand1;
+            found12[nf] = hits[h].operand2;
+            ++nf;
+        }
+        for (int i = 0; i < nf; ++i) {
+            g_hint11Operands[i] = found11[i];
+            g_hint12Operands[i] = found12[i];
+        }
+        InterlockedExchange(&g_hintTargetCount, nf);
+        if (nf > 0) {
+            DWORD funcsEntry = 0, nativeFn = 0;
+            SafeRead((const void*)(uintptr_t)found11[0], &funcsEntry, 4);
+            if (funcsEntry) SafeRead((const void*)(uintptr_t)(funcsEntry + 0x14), &nativeFn, 4);
+            Log("dlc2 hint hook: %d script 23101 func3 copy(ies) found; hint_11 operand=%p hint_12 operand=%p funcsEntry=%p native=%p proxy=%d",
+                nf, (void*)(uintptr_t)found11[0], (void*)(uintptr_t)found12[0], (void*)(uintptr_t)funcsEntry, (void*)(uintptr_t)nativeFn, g_dlc2HintProxy);
+        }
+    }
+    if (plan->srScanned) {
+        for (int h = 0; h < hitCount; ++h) {
+            const ScriptPattern& pat = g_scriptPatterns[hits[h].patternIdx];
+            if (pat.family != SCRIPT_PAT_SR) continue;
+            const SrSigInfo& sig = kSrSigs[pat.localIdx];
+            DWORD codeAddr = hits[h].codeAddr;
+            unsigned char* q = (unsigned char*)(uintptr_t)codeAddr;
+            DWORD guard = hits[h].guard;
+            if (guard == sig.guardOld) {
+                PatchDword(q + sig.guardOff, 0x64000000u);
+                DWORD after = 0;
+                SafeRead(q + sig.guardOff, &after, 4);
+                Log("dlc2 speedrun: found %s copy at %p; guard %s (%#lx -> %#lx, mode=%d)",
+                    sig.name, (void*)(uintptr_t)codeAddr,
+                    (after == 0x64000000u) ? "patched" : "PATCH FAILED",
+                    (unsigned long)guard, (unsigned long)after, g_srMode);
+                if (after != 0x64000000u) continue;
+            }
+            if (sig.isFinish) AddSrFinish(codeAddr + sig.successPrintOff, codeAddr + sig.checkOff, sig.achId);
+            else AddSrStart(codeAddr + sig.startPrintOff, sig.kindBit);
+            g_srFoundMask |= (1u << sig.kindBit);
+        }
+    }
+    if (plan->sdScanned) {
+        for (int h = 0; h < hitCount; ++h) {
+            const ScriptPattern& pat = g_scriptPatterns[hits[h].patternIdx];
+            if (pat.family != SCRIPT_PAT_SD) continue;
+            const SdSigInfo& sig = kSdSigs[pat.localIdx];
+            DWORD codeAddr = hits[h].codeAddr;
+            unsigned char* q = (unsigned char*)(uintptr_t)codeAddr;
+            DWORD guard = hits[h].guard;
+            if (guard == sig.guardOld) {
+                PatchDword(q + sig.guardOff, 0x64000000u);
+                DWORD after = 0;
+                SafeRead(q + sig.guardOff, &after, 4);
+                Log("base speedrun: found %s copy at %p; guard %s (%#lx -> %#lx, mode=%d)",
+                    sig.name, (void*)(uintptr_t)codeAddr,
+                    (after == 0x64000000u) ? "patched" : "PATCH FAILED",
+                    (unsigned long)guard, (unsigned long)after, g_sdMode);
+                if (after != 0x64000000u) continue;
+            }
+            if (sig.isFinish) AddSdFinish(codeAddr + sig.probeOff, sig.achId);
+            else AddSdStart(codeAddr + sig.probeOff, sig.kindBit);
+            g_sdFoundMask |= (1u << sig.kindBit);
+        }
+    }
+    if (plan->swScanned) {
+        for (int h = 0; h < hitCount; ++h) {
+            const ScriptPattern& pat = g_scriptPatterns[hits[h].patternIdx];
+            if (pat.family != SCRIPT_PAT_SW) continue;
+            DWORD codeAddr = hits[h].codeAddr;
+            unsigned char* q = (unsigned char*)(uintptr_t)codeAddr;
+            DWORD guard = hits[h].guard;
+            if (pat.localIdx == 3) {
+                const SwSigInfo& sig = kSwKrakenStartSig;
+                bool patched = true;
+                if (guard == sig.guardOld) {
+                    PatchDword(q + sig.guardOff, 0x64000000u);
+                    DWORD after = 0;
+                    SafeRead(q + sig.guardOff, &after, 4);
+                    patched = (after == 0x64000000u);
+                    Log("swan diver: found %s copy at %p; f16 guard %s (%#lx -> %#lx, mode=%d)",
+                        sig.name, (void*)(uintptr_t)codeAddr,
+                        patched ? "patched" : "PATCH FAILED",
+                        (unsigned long)guard, (unsigned long)after, g_swMode);
+                }
+                if (patched) g_swFoundMask |= kSwKrakenStartFoundBit;
+                continue;
+            }
+            const SwSigInfo& sig = kSwSigs[pat.localIdx];
+            int kind = sig.kindBit;
+            int foundBit = kind;
+            DWORD stickyIns = hits[h].stickyInsn;
+            int spot = (kind == 0) ? 0 : (kind == 1 ? 1 : (stickyIns == 0x140000f0u ? 2 : 1));
+            const char* nm = sig.name;
+            if (kind == 2) {
+                if (stickyIns == 0x140000b8u) {
+                    nm = "Ship right swan trigger (7746)";
+                    kind = 3;
+                    foundBit = 3;
+                } else if (stickyIns == 0x140000f0u) {
+                    nm = "Cliff swan trigger (11224)";
+                    kind = 2;
+                    foundBit = 2;
+                } else {
+                    nm = "unexpected swan trigger";
+                }
+            }
+            int entryKind = (kind == 3) ? 2 : kind;
+            if (guard == sig.guardOld) {
+                PatchDword(q + sig.guardOff, 0x64000000u);
+                DWORD after = 0;
+                SafeRead(q + sig.guardOff, &after, 4);
+                Log("swan diver: found %s copy at %p; guard %s (%#lx -> %#lx, mode=%d)",
+                    nm, (void*)(uintptr_t)codeAddr,
+                    (after == 0x64000000u) ? "patched" : "PATCH FAILED",
+                    (unsigned long)guard, (unsigned long)after, g_swMode);
+                if (after != 0x64000000u) continue;
+            }
+            AddSwSet(codeAddr + sig.setOff, entryKind, spot);
+            AddSwEntry(codeAddr + 0x1c, (kind == 3) ? 2 : kind, spot);
+            g_swFoundMask |= (1u << foundBit);
+        }
+    }
+    if (plan->chScanned) {
+        for (int h = 0; h < hitCount; ++h) {
+            const ScriptPattern& pat = g_scriptPatterns[hits[h].patternIdx];
+            if (pat.family != SCRIPT_PAT_CH) continue;
+            const ChSigInfo& sig = kChSigs[pat.localIdx];
+            DWORD codeAddr = hits[h].codeAddr;
+            unsigned char* q = (unsigned char*)(uintptr_t)codeAddr;
+            DWORD guard = hits[h].guard;
+            if (guard != sig.guardOld && guard != 0x64000000u) continue;
+            if (guard == sig.guardOld) {
+                PatchDword(q + sig.guardOff, 0x64000000u);
+                DWORD after = 0;
+                SafeRead(q + sig.guardOff, &after, 4);
+                Log("chapter: found %s copy at %p; guard %s (%#lx -> %#lx)",
+                    sig.name, (void*)(uintptr_t)codeAddr,
+                    (after == 0x64000000u) ? "patched" : "PATCH FAILED",
+                    (unsigned long)guard, (unsigned long)after);
+                if (after != 0x64000000u) continue;
+            }
+            g_chFoundMask |= (1u << pat.localIdx);
+        }
+    }
+}
+
+static void FinishScriptScans(const ScriptScanPlan* plan) {
+    if (!plan) return;
+    if (plan->hintScanned && InterlockedCompareExchange(&g_hintTargetCount, 0, 0) == 0)
+        Log("dlc2 hint hook: script 23101 func3 signature not found yet in %s (will rescan)", plan->levelName);
+    if (plan->srScanned) {
+        if ((g_srFoundMask & plan->srWant) != plan->srWant) {
+            if (!g_srLoggedMissing) {
+                g_srLoggedMissing = true;
+                Log("dlc2 speedrun: target scripts not all found yet in %s (foundMask=%#lx want=%#lx mode=%d; will rescan)",
+                    plan->levelName, (unsigned long)g_srFoundMask, (unsigned long)plan->srWant, g_srMode);
+            }
+        } else {
+            Log("dlc2 speedrun: targets ready in %s (foundMask=%#lx mode=%d start=%ld finish=%ld)",
+                plan->levelName, (unsigned long)g_srFoundMask, g_srMode,
+                (long)InterlockedCompareExchange(&g_srStartCount, 0, 0),
+                (long)InterlockedCompareExchange(&g_srFinishCount, 0, 0));
+        }
+    }
+    if (plan->sdScanned) {
+        if ((g_sdFoundMask & plan->sdWant) != plan->sdWant) {
+            if (!g_sdLoggedMissing) {
+                g_sdLoggedMissing = true;
+                Log("base speedrun: target scripts not all found yet in %s (attempt=%d foundMask=%#lx want=%#lx mode=%d; will rescan)",
+                    plan->levelName, plan->sdAttempt, (unsigned long)g_sdFoundMask, (unsigned long)plan->sdWant, g_sdMode);
+            }
+        } else {
+            Log("base speedrun: targets ready in %s (attempt=%d foundMask=%#lx want=%#lx finish=%ld start=%ld mode=%d)",
+                plan->levelName, plan->sdAttempt, (unsigned long)g_sdFoundMask, (unsigned long)plan->sdWant,
+                (long)InterlockedCompareExchange(&g_sdFinishCount, 0, 0),
+                (long)InterlockedCompareExchange(&g_sdStartCount, 0, 0), g_sdMode);
+        }
+    }
+    if (plan->swScanned) {
+        if ((g_swFoundMask & plan->swWant) != plan->swWant) {
+            if (!g_swLoggedMissing) {
+                g_swLoggedMissing = true;
+                Log("swan diver: target scripts not all found yet in %s (attempt=%d foundMask=%#lx want=%#lx mode=%d; will rescan)",
+                    plan->levelName, plan->swAttempt, (unsigned long)g_swFoundMask, (unsigned long)plan->swWant, g_swMode);
+            }
+        } else {
+            Log("swan diver: targets ready in %s (attempt=%d foundMask=%#lx want=%#lx count=%ld mode=%d)",
+                plan->levelName, plan->swAttempt, (unsigned long)g_swFoundMask, (unsigned long)plan->swWant,
+                (long)InterlockedCompareExchange(&g_swSetCount, 0, 0), g_swMode);
+        }
+    }
+    if (plan->chScanned) {
+        if (g_chFoundMask != g_chLoggedFoundMask) {
+            g_chLoggedFoundMask = g_chFoundMask;
+            Log("chapter: target scripts in %s: foundMask=%#lx (attempt=%d; f16 guards un-gated in memory)",
+                plan->levelName, (unsigned long)g_chFoundMask, plan->chAttempt);
+        }
+    }
+}
+
+static void ScanPatternMask(DWORD patternMask, ScriptScanHit* hits, int maxHits, int* hitCount) {
+    EnsureScriptPatternCatalog();
+    if (hitCount) *hitCount = 0;
+    InterlockedIncrement(&g_scriptScanPassCount);
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     DWORD addr = (DWORD)(uintptr_t)si.lpMinimumApplicationAddress;
     DWORD maxAddr = (DWORD)(uintptr_t)si.lpMaximumApplicationAddress;
-    int maxLen = 0;
-    for (int k = 0; k < CH_SIG_COUNT; ++k) if (kChSigs[k].len > maxLen) maxLen = kChSigs[k].len;
     while (addr < maxAddr) {
         MEMORY_BASIC_INFORMATION mbi;
         if (VirtualQuery((const void*)addr, &mbi, sizeof(mbi)) != sizeof(mbi)) break;
         DWORD base = (DWORD)(uintptr_t)mbi.BaseAddress;
         DWORD size = (DWORD)mbi.RegionSize;
+        // Only private writable heaps (where the engine copies/relocates DRM
+        // script sections); skip images and huge mapped bigfiles.
         bool readable = (mbi.State == MEM_COMMIT) && (mbi.Type == MEM_PRIVATE) &&
             !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
             (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
-        if (readable && size >= (DWORD)(maxLen * 4)) {
-            __try {
-                ScanChBuffer((unsigned char*)mbi.BaseAddress, (size_t)size);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                // region changed while scanning; skip it
-            }
+        if (readable && size >= 0x68u) {
+            ScanPatternRegion((const unsigned char*)mbi.BaseAddress, (size_t)size,
+                patternMask, hits, maxHits, hitCount);
         }
         DWORD next = base + size;
         if (next <= addr) break;
@@ -6046,27 +6299,125 @@ static void ScanChapterTargets() {
     }
 }
 
-static void UpdateChapterTargets(DWORD obj, const char* levelName) {
-    if (!g_chapters || !levelName || !levelName[0]) return;
-    if (strcmp(levelName, g_chScanLevel) != 0 || obj != g_chScanObj) {
-        strcpy_s(g_chScanLevel, sizeof(g_chScanLevel), levelName);
-        g_chScanObj = obj;
-        g_chFoundMask = 0;
-        g_chLoggedFoundMask = 0;
-        g_chLastScanTick = 0;
-        g_chScanAttempts = 0;
+static bool ScanGenerationCurrent(LONG gen) {
+    return InterlockedCompareExchange(&g_scanInputGen, 0, 0) == gen;
+}
+
+struct ScriptScanStateBackup {
+    char hintLevel[64];
+    DWORD hintLastTick;
+    LONG hintTargetCount;
+    char srLevel[64];
+    DWORD srObj, srLastTick, srFoundMask;
+    bool srLoggedMissing;
+    LONG srFinishCount, srStartCount;
+    char sdLevel[64];
+    DWORD sdObj, sdLastTick, sdFoundMask;
+    int sdAttempts;
+    bool sdLoggedMissing;
+    LONG sdFinishCount, sdStartCount;
+    char swLevel[64];
+    DWORD swObj, swLastTick, swFoundMask;
+    int swAttempts;
+    bool swLoggedMissing;
+    LONG swSetCount, swEntryCount;
+    char chLevel[64];
+    DWORD chObj, chLastTick, chFoundMask, chLoggedFoundMask;
+    int chAttempts;
+};
+
+static void BackupScriptScanState(ScriptScanStateBackup* b) {
+    memset(b, 0, sizeof(*b));
+    strcpy_s(b->hintLevel, sizeof(b->hintLevel), g_hintScanLevel);
+    b->hintLastTick = g_hintLastScanTick;
+    b->hintTargetCount = InterlockedCompareExchange(&g_hintTargetCount, 0, 0);
+    strcpy_s(b->srLevel, sizeof(b->srLevel), g_srScanLevel);
+    b->srObj = g_srScanObj; b->srLastTick = g_srLastScanTick; b->srFoundMask = g_srFoundMask;
+    b->srLoggedMissing = g_srLoggedMissing;
+    b->srFinishCount = InterlockedCompareExchange(&g_srFinishCount, 0, 0);
+    b->srStartCount = InterlockedCompareExchange(&g_srStartCount, 0, 0);
+    strcpy_s(b->sdLevel, sizeof(b->sdLevel), g_sdScanLevel);
+    b->sdObj = g_sdScanObj; b->sdLastTick = g_sdLastScanTick; b->sdFoundMask = g_sdFoundMask;
+    b->sdAttempts = g_sdScanAttempts; b->sdLoggedMissing = g_sdLoggedMissing;
+    b->sdFinishCount = InterlockedCompareExchange(&g_sdFinishCount, 0, 0);
+    b->sdStartCount = InterlockedCompareExchange(&g_sdStartCount, 0, 0);
+    strcpy_s(b->swLevel, sizeof(b->swLevel), g_swScanLevel);
+    b->swObj = g_swScanObj; b->swLastTick = g_swLastScanTick; b->swFoundMask = g_swFoundMask;
+    b->swAttempts = g_swScanAttempts; b->swLoggedMissing = g_swLoggedMissing;
+    b->swSetCount = InterlockedCompareExchange(&g_swSetCount, 0, 0);
+    b->swEntryCount = InterlockedCompareExchange(&g_swEntryCount, 0, 0);
+    strcpy_s(b->chLevel, sizeof(b->chLevel), g_chScanLevel);
+    b->chObj = g_chScanObj; b->chLastTick = g_chLastScanTick; b->chFoundMask = g_chFoundMask;
+    b->chLoggedFoundMask = g_chLoggedFoundMask; b->chAttempts = g_chScanAttempts;
+}
+
+static void RestoreScriptScanState(const ScriptScanStateBackup* b) {
+    strcpy_s(g_hintScanLevel, sizeof(g_hintScanLevel), b->hintLevel);
+    g_hintLastScanTick = b->hintLastTick;
+    InterlockedExchange(&g_hintTargetCount, b->hintTargetCount);
+    strcpy_s(g_srScanLevel, sizeof(g_srScanLevel), b->srLevel);
+    g_srScanObj = b->srObj; g_srLastScanTick = b->srLastTick; g_srFoundMask = b->srFoundMask;
+    g_srLoggedMissing = b->srLoggedMissing;
+    InterlockedExchange(&g_srFinishCount, b->srFinishCount);
+    InterlockedExchange(&g_srStartCount, b->srStartCount);
+    strcpy_s(g_sdScanLevel, sizeof(g_sdScanLevel), b->sdLevel);
+    g_sdScanObj = b->sdObj; g_sdLastScanTick = b->sdLastTick; g_sdFoundMask = b->sdFoundMask;
+    g_sdScanAttempts = b->sdAttempts; g_sdLoggedMissing = b->sdLoggedMissing;
+    InterlockedExchange(&g_sdFinishCount, b->sdFinishCount);
+    InterlockedExchange(&g_sdStartCount, b->sdStartCount);
+    strcpy_s(g_swScanLevel, sizeof(g_swScanLevel), b->swLevel);
+    g_swScanObj = b->swObj; g_swLastScanTick = b->swLastTick; g_swFoundMask = b->swFoundMask;
+    g_swScanAttempts = b->swAttempts; g_swLoggedMissing = b->swLoggedMissing;
+    InterlockedExchange(&g_swSetCount, b->swSetCount);
+    InterlockedExchange(&g_swEntryCount, b->swEntryCount);
+    strcpy_s(g_chScanLevel, sizeof(g_chScanLevel), b->chLevel);
+    g_chScanObj = b->chObj; g_chLastScanTick = b->chLastTick; g_chFoundMask = b->chFoundMask;
+    g_chLoggedFoundMask = b->chLoggedFoundMask; g_chScanAttempts = b->chAttempts;
+}
+
+static int RunScriptScanCycle(DWORD familyMask, DWORD obj, const char* levelName,
+                              LONG expectedGen, bool checkGen) {
+    if (checkGen && !ScanGenerationCurrent(expectedGen)) return SCRIPT_SCAN_STALE;
+    ScriptScanPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.familyMask = familyMask;
+    if (levelName) strcpy_s(plan.levelName, sizeof(plan.levelName), levelName);
+    ScriptScanStateBackup backup;
+    if (checkGen) BackupScriptScanState(&backup);
+    PrepareScriptScans(&plan, obj);
+    if (checkGen && !ScanGenerationCurrent(expectedGen)) {
+        RestoreScriptScanState(&backup);
+        return SCRIPT_SCAN_STALE;
     }
-    DWORD now = GetTickCount();
-    DWORD interval = (g_chScanAttempts < 15) ? 2000u : 5000u;
-    if (g_chLastScanTick && (DWORD)(now - g_chLastScanTick) < interval) return;
-    g_chLastScanTick = now;
-    ++g_chScanAttempts;
-    ScanChapterTargets();
-    if (g_chFoundMask != g_chLoggedFoundMask) {
-        g_chLoggedFoundMask = g_chFoundMask;
-        Log("chapter: target scripts in %s: foundMask=%#lx (attempt=%d; f16 guards un-gated in memory)",
-            levelName, (unsigned long)g_chFoundMask, g_chScanAttempts);
+    if (!plan.scan) return SCRIPT_SCAN_IDLE;
+    ScriptScanHit hits[SCRIPT_SCAN_MAX_HITS];
+    int hitCount = 0;
+    DWORD scanStart = GetTickCount();
+    ScanPatternMask(plan.patternMask, hits, SCRIPT_SCAN_MAX_HITS, &hitCount);
+    DWORD elapsed = GetTickCount() - scanStart;
+    if (checkGen && g_scriptScanMidPassHook) g_scriptScanMidPassHook();
+    bool lockHeld = false;
+    if (checkGen) {
+        if (g_scanInputLockInit) {
+            EnterCriticalSection(&g_scanInputLock);
+            lockHeld = true;
+        }
+        if (!ScanGenerationCurrent(expectedGen)) {
+            if (lockHeld) LeaveCriticalSection(&g_scanInputLock);
+            Log("script-scan: discarded stale pass #%ld patterns=%#lx hits=%d elapsed=%lums level=%s (generation changed; will retry with fresh snapshot)",
+                (long)InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0), (unsigned long)plan.patternMask,
+                hitCount, (unsigned long)elapsed, plan.levelName);
+            RestoreScriptScanState(&backup);
+            return SCRIPT_SCAN_STALE;
+        }
     }
+    Log("script-scan: pass #%ld patterns=%#lx hits=%d elapsed=%lums level=%s",
+        (long)InterlockedCompareExchange(&g_scriptScanPassCount, 0, 0), (unsigned long)plan.patternMask,
+        hitCount, (unsigned long)elapsed, plan.levelName);
+    ApplyScanHits(&plan, hits, hitCount);
+    FinishScriptScans(&plan);
+    if (lockHeld) LeaveCriticalSection(&g_scanInputLock);
+    return SCRIPT_SCAN_DONE;
 }
 
 // ==================== READ-ONLY PROGRESS POLLER ====================
@@ -6547,53 +6898,73 @@ static void OnProgressChange(const ProgressSnap& prev, const ProgressSnap& cur) 
     LogState("poller-state", cur);
 }
 
-// ==================== SCRIPT SCAN WORKER (v0.8.35) ====================
-// Whole-process memory scans are slow (tens of seconds once a level has loaded),
-// so they must not run on the progress poller thread.  The poller publishes the
-// latest snapshot's object/level under a lock; this thread runs the scans at
-// the same cadence as before.
-static CRITICAL_SECTION g_scanInputLock;
-static bool g_scanInputLockInit = false;
+// ==================== SCRIPT SCAN WORKER (v0.8.35, unified v0.8.37) ====================
+// Whole-process memory scans must not run on the progress poller thread.  The
+// poller publishes the latest snapshot's object/level under a lock; this thread
+// runs one unified pass for all enabled families per cycle.  The generation
+// increments only when the published object/level actually changes, so a pass
+// that finishes after a level/obj change is discarded without patching and is
+// retried immediately with the fresh snapshot.
 static DWORD g_scanInputObj = 0;
 static char g_scanInputLevel[64] = {0};
 static bool g_scanInputValid = false;
 
 static void PublishScanInput(DWORD obj, const char* levelName) {
     if (!g_scanInputLockInit) return;
-    EnterCriticalSection(&g_scanInputLock);
-    g_scanInputObj = obj;
     if (!levelName) levelName = "";
+    EnterCriticalSection(&g_scanInputLock);
+    bool changed = !g_scanInputValid || g_scanInputObj != obj ||
+                   strcmp(g_scanInputLevel, levelName) != 0;
+    g_scanInputObj = obj;
     strcpy_s(g_scanInputLevel, sizeof(g_scanInputLevel), levelName);
     g_scanInputValid = true;
+    if (changed) InterlockedIncrement(&g_scanInputGen);
     LeaveCriticalSection(&g_scanInputLock);
 }
 
-static bool GetScanInput(DWORD* obj, char* levelName, size_t cap) {
+static bool GetScanInputSnapshot(DWORD* obj, char* levelName, size_t cap, LONG* gen) {
     if (!g_scanInputLockInit || !obj || !levelName || cap == 0) return false;
     EnterCriticalSection(&g_scanInputLock);
     bool valid = g_scanInputValid;
     if (valid) {
         *obj = g_scanInputObj;
         strcpy_s(levelName, cap, g_scanInputLevel);
+        if (gen) *gen = InterlockedCompareExchange(&g_scanInputGen, 0, 0);
     } else {
         levelName[0] = 0;
+        if (gen) *gen = 0;
     }
     LeaveCriticalSection(&g_scanInputLock);
     return valid;
 }
 
+static bool GetScanInput(DWORD* obj, char* levelName, size_t cap) {
+    return GetScanInputSnapshot(obj, levelName, cap, nullptr);
+}
+
 static DWORD WINAPI ScriptScanThread(LPVOID) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // The per-family Update* entry points and the 3-argument GetScanInput
+    // remain available to the offline test build (which includes this file);
+    // reference them here so release builds with /W4 /WX do not drop them as
+    // unused static functions.  The game worker itself uses the unified pass.
+    (void)&UpdateHintTargets;
+    (void)&UpdateSpeedRunTargets;
+    (void)&UpdateSpeedDemonTargets;
+    (void)&UpdateSwanTargets;
+    (void)&UpdateChapterTargets;
+    (void)&GetScanInput;
     for (;;) {
         Sleep(250);
         DWORD obj = 0;
         char levelName[64] = {0};
-        if (!GetScanInput(&obj, levelName, sizeof(levelName))) continue;
-        UpdateHintTargets(levelName);
-        UpdateSpeedRunTargets(obj, levelName);
-        UpdateSpeedDemonTargets(obj, levelName);
-        UpdateSwanTargets(obj, levelName);
-        UpdateChapterTargets(obj, levelName);
+        LONG gen = 0;
+        if (!GetScanInputSnapshot(&obj, levelName, sizeof(levelName), &gen)) continue;
+        for (;;) {
+            int rc = RunScriptScanCycle(SCRIPT_FAM_ALL, obj, levelName, gen, true);
+            if (rc != SCRIPT_SCAN_STALE) break;
+            if (!GetScanInputSnapshot(&obj, levelName, sizeof(levelName), &gen)) break;
+        }
     }
 }
 
@@ -6639,7 +7010,7 @@ DWORD WINAPI InitThread(LPVOID) {
     if (dot) strcpy(dot, ".ini"); else strcat(g_iniPath, ".ini");
 
     g_enabled = ReadIniBool("Achievements", "Enabled", false) ? 1 : 0;
-    Log("TruAchievements 0.8.36 init. Enabled=%ld", (long)g_enabled);
+    Log("TruAchievements 0.8.37 init. Enabled=%ld", (long)g_enabled);
     if (!g_enabled) { Log("disabled in ini"); return 0; }
 
     InitializeCriticalSection(&g_stateLock);
@@ -6773,7 +7144,7 @@ DWORD WINAPI InitThread(LPVOID) {
         Log("poller disabled in ini");
         return 0;
     }
-    Log("poller: starting (250 ms, read-only); script scans on worker thread");
+    Log("poller: starting (250 ms, read-only); script scans on worker thread (unified single-pass, generation-checked)");
     HANDLE scanThread = CreateThread(nullptr, 0, ScriptScanThread, nullptr, 0, nullptr);
     if (scanThread) CloseHandle(scanThread);
     else Log("WARNING: script scan thread not created (in-memory script scans disabled)");
