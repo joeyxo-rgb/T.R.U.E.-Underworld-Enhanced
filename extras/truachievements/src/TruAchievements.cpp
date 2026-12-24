@@ -1,4 +1,4 @@
-// TruAchievements 0.8.35 - Local achievement parity for TRU PC (Steam 1.1, x86).
+// TruAchievements 0.8.36 - Local achievement parity for TRU PC (Steam 1.1, x86).
 //
 //
 //
@@ -7,6 +7,21 @@
 //
 //
 //
+//
+// 0.8.36 (hardest-difficulty achievement id 2 from the game's own finale check only):
+//   - On PC the legacy difficulty float at 0x8ab648 stays 1.0f, so the poller's
+//     end-game comparison with the hardest constant 0x84289c could never be
+//     true and only logged a false "not earned" line.  The poller no longer
+//     awards or rejects the hardest-difficulty achievement (id 2) on the l7_yggdrasil_end ->
+//     l1_* transition; it keeps only the idempotent Arctic Sea id 46 fallback.
+//   - Achievement id 2 is awarded only through the game's own Arctic
+//     Sea finale script 18497: the chapter scanner un-gates its outer
+//     corebase.f16 guard in memory and leaves the inner stickybool 0x12c
+//     hardest-difficulty check live (achievement index 8 -> id 2 only while
+//     the flag is set).  The game sets that flag for a HARD new game (script
+//     121 f6) and clears it from its own tailoring menu close handlers when
+//     the settings are not all hard (script 39 f2 / 262 f2).  The legacy
+//     difficulty floats are logged read-only and never used for awards.
 //
 // 0.8.35 (script scans off the progress poller thread):
 //   - The 250 ms read-only progress poller no longer runs the whole-process
@@ -453,10 +468,11 @@
 //            l4_* -> l5_*                  -> Southern Mexico id 43
 //            l5_* -> l6_*                  -> Jan Mayen Island id 44
 //            l6_* -> l7_*                  -> Andaman Sea id 45
-//            l7_yggdrasil_end -> l1_*      -> Arctic Sea id 46 (+ Master
-//              Survivalist id 2 when difficulty table [0x8ab648] == 2.0,
-//              the same check 0x5561e0 uses; confirmed by the GAME COMPLETE
-//              Treasure Hunt transition at 16:55:12 on 2026-12-20)
+//            l7_yggdrasil_end -> l1_*      -> Arctic Sea id 46 (poller
+//              fallback; the Arctic Sea finale script 18497 also awards id 46
+//              and hardest-difficulty id 2 through its own stickybool 0x12c
+//              check when the chapter scanner un-gates its outer f16 guard;
+//              the old PC-dead difficulty float [0x8ab648] is not used)
 //          Chapter transitions are announced only on live sequential level
 //          changes; loads / baselines / object changes are marked silent, and
 //          chapters already passed on a loaded save are marked silent too.
@@ -5902,7 +5918,7 @@ static const BYTE kChAndamanAMask[13] = { 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 1, 0 
 // kChAndamanB: Andaman Sea finale script 17834 f1 (cine_270 path)
 static const DWORD kChAndamanBWords[13] = { 0x09000018, 0x66000000, 0xbeebbeeb, 0x06000018, 0x64000004, 0x00000011, 0x0f000014, 0x65000000, 0xbeebbeeb, 0x00000012, 0x0f000018, 0x65000000, 0xbeebbeeb };
 static const BYTE kChAndamanBMask[13] = { 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0 };
-// kChArctic: Arctic Sea finale script 18497 (also checks stickybool 0x2c=hardest-difficulty idx8)
+// kChArctic: Arctic Sea finale script 18497 (also checks stickybool 0x12c=hardest-difficulty idx8)
 static const DWORD kChArcticWords[20] = { 0x00000000, 0x00000001, 0x00000002, 0x00000003, 0x09000000, 0x66000000, 0xbeebbeeb, 0x06000000, 0x6400002d, 0x00000004, 0x00000005, 0x05000000, 0xbeebbeeb, 0x04000001, 0x66000000, 0xbeebbeeb, 0x00000006, 0x0f0002a8, 0x65000000, 0xbeebbeeb };
 static const BYTE kChArcticMask[20] = { 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1, 0 };
 
@@ -6258,7 +6274,7 @@ static void AnnounceChapterTransition(const ProgressSnap& prev, const ProgressSn
 static void LogState(const char* tag, const ProgressSnap& s) {
     unsigned dm = DoneMask(s), hm = HardMask(s);
     uint32_t treasure = s.cnt[16], relic = s.cnt[32];
-    Log("%s: obj=%#lx level=%d levelName='%s' flags=%#x levels=%lu doneMask=%#x hardMask=%#x pop=%lu treasure=%lu relic=%lu difficulty=%.2f (hardest=%.2f)",
+    Log("%s: obj=%#lx level=%d levelName='%s' flags=%#x levels=%lu doneMask=%#x hardMask=%#x pop=%lu treasure=%lu relic=%lu legacyDifficulty=%.2f (hardestConstant=%.2f, logged only)",
         tag, (unsigned long)s.obj, s.level, s.levelName, (unsigned)s.flags, (unsigned long)s.levelCount, dm, hm,
         (unsigned long)s.pop, (unsigned long)treasure, (unsigned long)relic, (double)s.difficulty, (double)s.hardDifficulty);
     Log("  typeTotal[16]: %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu",
@@ -6411,12 +6427,8 @@ static void OnProgressChange(const ProgressSnap& prev, const ProgressSnap& cur) 
             sprintf_s(detail, sizeof(detail), "level %s -> %s (game completed / Treasure Hunt)",
                 prev.levelName, cur.levelName);
             Announce("state-endgame", 46, detail);
-            if (cur.difficulty == cur.hardDifficulty) {
-                Announce("state-endgame", 2, "game completed on hardest difficulty");
-            } else {
-                Log("poller: game completed but difficulty %.2f != hardest %.2f (hardest-difficulty achievement not earned)",
-                    (double)cur.difficulty, (double)cur.hardDifficulty);
-            }
+            Log("poller: endgame transition %s -> %s; hardest-difficulty achievement (id 2) is decided only by the Arctic Sea finale script 18497 stickybool 0x12c check",
+                prev.levelName, cur.levelName);
         } else if (curProCtx) {
             if (!prevProCtx) MarkLevelBaseline(cur, bulk ? "prologue-load" : "prologue-start");
         } else if (LevelPrefix(prev.levelName) == 0) {
@@ -6589,7 +6601,7 @@ static DWORD WINAPI ScriptScanThread(LPVOID) {
 static void LogSupportSummary() {
     Log("state-detected achievements: treasures 4/5/9/10 (cell kind1,type0), "
         "relics 11/12/13 (cell kind2,type0), Prologue+chapters 1/40-46 via in-memory f16 un-gate of the chapter finale scripts (native-call-chapter) + stateful poller fallback (Chapters=%s), "
-        "hardest-difficulty achievement 2 at game end if difficulty==hardest, "
+        "hardest-difficulty achievement 2 via the Arctic finale script 18497 stickybool 0x12c check (native-call-chapter), "
         "DLC1 49 (relic cell kind2,type8) and 48 (28 treasures cell kind1,type8 + relic), "
         "DLC1 47 on BinkOpen(credits_DLC1), "
         "DLC2 51 (relic cell kind2,type9 + bitset 235), 50 (20 treasures cell kind1,type9 + bitset 236..255), "
@@ -6627,7 +6639,7 @@ DWORD WINAPI InitThread(LPVOID) {
     if (dot) strcpy(dot, ".ini"); else strcat(g_iniPath, ".ini");
 
     g_enabled = ReadIniBool("Achievements", "Enabled", false) ? 1 : 0;
-    Log("TruAchievements 0.8.35 init. Enabled=%ld", (long)g_enabled);
+    Log("TruAchievements 0.8.36 init. Enabled=%ld", (long)g_enabled);
     if (!g_enabled) { Log("disabled in ini"); return 0; }
 
     InitializeCriticalSection(&g_stateLock);

@@ -1,7 +1,8 @@
-// Offline logic test for TruAchievements (v0.8.35 source; covers v0.8.22-v0.8.35):
-// script scans on a worker thread, custom toast WAV sound + game chime DRM/FSB4
-// decode, footer prompts, font UV inset, input block, Title Update text loading,
-// Swan Diver 14/17/18 f16 un-gate, masked signatures, native awards.
+// Offline logic test for TruAchievements (v0.8.36 source; covers v0.8.22-v0.8.36):
+// Master Survivalist awarded only by the Arctic finale native call, script scans
+// on a worker thread, custom toast WAV sound + game chime DRM/FSB4 decode, footer
+// prompts, font UV inset, input block, Title Update text loading, Swan Diver
+// 14/17/18 f16 un-gate, masked signatures, native awards.
 #include "../src/TruAchievements.cpp"
 
 static int g_fail = 0, g_pass = 0;
@@ -341,9 +342,17 @@ int main(int argc, char** argv) {
                   strstr(sbuf, "UpdateSpeedRunTargets(obj, levelName)") != nullptr &&
                   strstr(sbuf, "UpdateSpeedDemonTargets(obj, levelName)") != nullptr &&
                   strstr(sbuf, "UpdateSwanTargets(obj, levelName)") != nullptr &&
-                  strstr(sbuf, "UpdateChapterTargets(obj, levelName)") != nullptr &&
-                  strstr(sbuf, "TruAchievements 0.8.35 init. Enabled=%ld") != nullptr,
+                  strstr(sbuf, "UpdateChapterTargets(obj, levelName)") != nullptr,
                   "v0.8.35: progress poller no longer blocks on script memory scans (worker thread owns scans)");
+            check(strstr(sbuf, "TruAchievements 0.8.36 init. Enabled=%ld") != nullptr &&
+                  strstr(sbuf, "if (cur.difficulty == cur.hardDifficulty)") == nullptr &&
+                  strstr(sbuf, "Announce(\"state-endgame\", 2") == nullptr &&
+                  strstr(sbuf, "Announce(\"state-endgame\", 46, detail)") != nullptr &&
+                  strstr(sbuf, "stickybool 0x12c check") != nullptr &&
+                  strstr(sbuf, "hardest-difficulty achievement 2 at game end if difficulty==hardest") == nullptr &&
+                  strstr(sbuf, "stickybool 0x2c=hardest-difficulty") == nullptr &&
+                  strstr(sbuf, "legacyDifficulty=%.2f (hardestConstant=%.2f, logged only)") != nullptr,
+                  "v0.8.36: Master Survivalist id 2 no longer uses the PC-dead difficulty float; poller keeps id 46 only");
             check(strstr(sbuf, "Toast notifications on live unlocks") == nullptr &&
                   strstr(sbuf, "Earned state kept in TruAchievements.state") != nullptr &&
                   strstr(sbuf, "Treasures %lu/179") == nullptr &&
@@ -2064,6 +2073,25 @@ int main(int argc, char** argv) {
             g_toastPcmState[0] = g_toastPcmState[1] = 0;
             free(wav);
         }
+    }
+
+    // ---- v0.8.36 Master Survivalist: poller never awards id 2; native finale call only ----
+    {
+        ResetPollerCtx();
+        ProgressSnap p, c;
+        memset(&p, 0, sizeof(p)); memset(&c, 0, sizeof(c));
+        p.obj = c.obj = 0x3636; p.level = c.level = 0;
+        strcpy_s(p.levelName, sizeof(p.levelName), "l7_yggdrasil_end");
+        strcpy_s(c.levelName, sizeof(c.levelName), "l1_seatop");
+        p.difficulty = c.difficulty = 2.0f;
+        p.hardDifficulty = c.hardDifficulty = 2.0f;
+        OnProgressChange(p, c);
+        check(Seen(46) == 1 && Seen(2) == 0,
+              "v0.8.36: endgame poller fallback awards id 46 only, never id 2 from the difficulty float");
+        ResetPollerCtx();
+        OnAchievementCall(8, 0x401234);
+        check(Seen(2) == 1 && Seen(46) == 0,
+              "v0.8.36: Master Survivalist id 2 comes only from the Arctic finale native call (index 8)");
     }
 
     // ---- v0.8.35 script scan worker handoff ----
