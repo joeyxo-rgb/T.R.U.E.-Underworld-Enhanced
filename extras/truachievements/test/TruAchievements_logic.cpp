@@ -1,8 +1,7 @@
-// Offline logic test for TruAchievements (v0.8.32 source; covers v0.8.22-v0.8.32):
-// input block, Title Update text loading, UI/hotkeys/fonts/footer prompts,
-// font-atlas UV inset, device hooks, Swan Diver 14/17/18 in-memory f16
-// un-gate, masked signatures, probe suppression, native awards, combat proxy
-// and climber thresholds.
+// Offline logic test for TruAchievements (v0.8.33 source; covers v0.8.22-v0.8.33):
+// toast chime selection + DRM/FSB4 IMA ADPCM decode, footer prompts, font UV
+// inset, input block, Title Update text loading, Swan Diver 14/17/18 f16
+// un-gate, masked signatures, native awards.
 #include "../src/TruAchievements.cpp"
 
 static int g_fail = 0, g_pass = 0;
@@ -262,6 +261,19 @@ int main(int argc, char** argv) {
                   strstr(sbuf, "float u1 = ((float)(g->x + g->adv) - 0.5f) / g_uiFontAtlasW;") != nullptr &&
                   strstr(sbuf, "float v1 = ((float)((uint32_t)g->y + (uint32_t)g_uiFontCellH) - 0.5f) / g_uiFontAtlasH;") != nullptr,
                   "v0.8.32: TRU font glyph quads inset by half a texel to prevent atlas neighbor bleed");
+            check(strstr(sbuf, "#include <mmsystem.h>") != nullptr &&
+                  strstr(sbuf, "static bool g_toastSoundEnabled = true;") != nullptr &&
+                  strstr(sbuf, "ReadIniBool(\"Overlay\", \"ToastSound\", true)") != nullptr &&
+                  strstr(sbuf, "ToastSoundKindForPack(a->pack)") != nullptr &&
+                  strstr(sbuf, "PlayToastSound(playSoundKind)") != nullptr &&
+                  strstr(sbuf, "waveOutOpen(&h, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL)") != nullptr &&
+                  strstr(sbuf, "FindDrmSectionData(drm, dlen, 6, cand[i].waveId, &secLen)") != nullptr,
+                  "v0.8.33: runtime toast chime (DRM wave scan + FSB4 IMA decode + WinMM waveOut) wired to toasts");
+            check(strstr(sbuf, "Toast notifications on live unlocks") == nullptr &&
+                  strstr(sbuf, "Earned state kept in TruAchievements.state") != nullptr &&
+                  strstr(sbuf, "Treasures %lu/179") == nullptr &&
+                  strstr(sbuf, "DLC 2: treasures %lu/20") == nullptr,
+                  "v0.8.33: footer drops toast note and achievement rows drop duplicate CURRENT SAVE counters");
             check(strstr(sbuf, "\"Clear all three bike speedruns\"") != nullptr &&
                   strstr(sbuf, "\"Beat the Refinery speedrun\"") != nullptr &&
                   strstr(sbuf, "\"Beat the second speedrun in Lara's Shadow\"") != nullptr &&
@@ -1581,6 +1593,143 @@ int main(int argc, char** argv) {
         InterlockedExchange(&g_inputBlockLatch, 0);
         InterlockedExchange(&g_inputBlockActiveLogged, 0);
         g_combinedInputTramp = nullptr;
+    }
+
+    // ---- v0.8.33 unlock toast chime: pack mapping, DRM scan, FSB4 IMA decode ----
+    {
+        check(ToastSoundKindForPack("base") == 0 && ToastSoundKindForPack("dlc1") == 0 &&
+              ToastSoundKindForPack("dlc2") == 1 && ToastSoundKindForPack(nullptr) == 0,
+              "v0.8.33: base/Ash toasts select wave 4545 kind, Lara's Shadow selects wave 926 kind");
+        ToastSoundSource cs[4];
+        memset(cs, 0, sizeof(cs));
+        int n0 = ToastSoundCandidates(0, cs, 4);
+        check(n0 == 3 && strcmp(cs[0].fileName, "dlc2_checkpoint.drm") == 0 && cs[0].waveId == 4545u &&
+              strcmp(cs[1].fileName, "dlc2_checkpoint.drm") == 0 && cs[1].waveId == 926u &&
+              strcmp(cs[2].fileName, "generalbank.drm") == 0 && cs[2].waveId == 926u,
+              "v0.8.33: base/Ash candidates: wave 4545 then 926 fallback (DLC2 bank, generalbank)");
+        memset(cs, 0, sizeof(cs));
+        int n1 = ToastSoundCandidates(1, cs, 4);
+        check(n1 == 2 && strcmp(cs[0].fileName, "dlc2_checkpoint.drm") == 0 && cs[0].waveId == 926u &&
+              strcmp(cs[1].fileName, "generalbank.drm") == 0 && cs[1].waveId == 926u,
+              "v0.8.33: Lara's Shadow candidates: wave 926 from DLC2 bank then generalbank");
+        memset(cs, 0, sizeof(cs));
+        check(ToastSoundCandidates(0, cs, 1) == 1 && cs[0].waveId == 4545u,
+              "v0.8.33: candidate list honours maxOut");
+
+        // Synthetic decoded DRM: two sections, the wave section is the second.
+        const size_t kDrmSize = 4096;
+        unsigned char* drm = (unsigned char*)calloc(1, kDrmSize);
+        check(drm != nullptr, "v0.8.33: synthetic DRM buffer allocated");
+        if (drm) {
+            uint32_t ver = 19, nsec = 2, namesz = 0, padsz = 0;
+            memcpy(drm, &ver, 4);
+            memcpy(drm + 4, &namesz, 4);
+            memcpy(drm + 8, &padsz, 4);
+            memcpy(drm + 20, &nsec, 4);
+            // section 0: texture type 5 id 7, 8-byte payload at 64
+            const size_t r0 = 24;
+            int32_t ssz0 = 8;
+            uint32_t sid0 = 7;
+            memcpy(drm + r0, &ssz0, 4);
+            drm[r0 + 4] = 5;
+            memcpy(drm + r0 + 12, &sid0, 4);
+            // section 1: wave type 6 id 4545, 40-byte payload at 72
+            const size_t r1 = 24 + 20;
+            int32_t ssz1 = 40;
+            uint32_t sid1 = 4545;
+            memcpy(drm + r1, &ssz1, 4);
+            drm[r1 + 4] = 6;
+            memcpy(drm + r1 + 12, &sid1, 4);
+            memset(drm + 64, 0x11, 8);
+            memset(drm + 72, 0xA5, 40);
+            drm[72 + 39] = 0x5A;
+            size_t outLen = 123;
+            const unsigned char* found = FindDrmSectionData(drm, kDrmSize, 6, 4545, &outLen);
+            check(found == drm + 72 && outLen == 40 && found[0] == 0xA5 && found[39] == 0x5A,
+                  "v0.8.33: DRM section scan locates wave type=6 id=4545 payload");
+            check(FindDrmSectionData(drm, kDrmSize, 6, 9999, &outLen) == nullptr && outLen == 0,
+                  "v0.8.33: DRM section scan rejects unknown wave id");
+            check(FindDrmSectionData(drm, kDrmSize, 5, 4545, &outLen) == nullptr,
+                  "v0.8.33: DRM section scan matches section type");
+            check(FindDrmSectionData(drm, 80, 6, 4545, &outLen) == nullptr,
+                  "v0.8.33: DRM section scan rejects truncated payload");
+            free(drm);
+        }
+
+        // Synthetic PC Wave section: 16-byte pre-header + FSB4 + 80-byte sample
+        // header + two 36-byte IMA blocks (128 declared samples).
+        unsigned char wave[16 + 0x30 + 80 + 72 + 16];
+        memset(wave, 0, sizeof(wave));
+        uint32_t preRate = 44100u;
+        memcpy(wave, &preRate, 4);
+        unsigned char* fsb = wave + 16;
+        memcpy(fsb, "FSB4", 4);
+        uint32_t one = 1, shsz = 80, dsz = 72, mode = 0x22, length = 128, deffreq = 44100;
+        memcpy(fsb + 4, &one, 4);
+        memcpy(fsb + 8, &shsz, 4);
+        memcpy(fsb + 12, &dsz, 4);
+        memcpy(fsb + 20, &mode, 4);
+        unsigned char* sh = fsb + 0x30;
+        memcpy(sh + 32, &length, 4);
+        memcpy(sh + 52, &deffreq, 4);
+        uint16_t nch = 1;
+        memcpy(sh + 62, &nch, 2);
+        unsigned char* blocks = fsb + 0x30 + 80;
+        // block 0: pred=100, idx=0, zero nibbles -> constant 100 (step 7, diff 0)
+        blocks[0] = 100;
+        // block 1: pred=-50, idx=4, first low nibble = 1 (step 11 -> diff 1+2=3) -> -47
+        int16_t pred1 = -50;
+        memcpy(blocks + 36, &pred1, 2);
+        blocks[36 + 2] = 4;
+        blocks[36 + 4] = 0x01;
+        short* pcm = nullptr;
+        int count = -1, rate = 0;
+        bool okDec = DecodeWaveSectionToPcm(wave, sizeof(wave), &pcm, &count, &rate);
+        check(okDec && pcm && count == 128 && rate == 44100 &&
+              pcm[0] == 100 && pcm[63] == 100 && pcm[64] == -50 && pcm[65] == -47,
+              "v0.8.33: synthetic Wave/FSB4 IMA ADPCM decodes expected PCM (sample header, nibble order)");
+        free(pcm);
+
+        // Small trailing alignment padding (16 bytes, like wave 4545) is accepted.
+        uint32_t padDsz = 88u;
+        memcpy(fsb + 12, &padDsz, 4);
+        pcm = nullptr; count = -1; rate = 0;
+        check(DecodeWaveSectionToPcm(wave, sizeof(wave), &pcm, &count, &rate) &&
+              pcm && count == 128 && rate == 44100 && pcm[64] == -50 && pcm[65] == -47,
+              "v0.8.33: FSB4 decoder accepts sub-block trailing alignment padding");
+        free(pcm);
+        memcpy(fsb + 12, &dsz, 4);
+
+        // Declared length trims the decoded sample count.
+        uint32_t shortLen = 100;
+        memcpy(sh + 32, &shortLen, 4);
+        pcm = nullptr; count = -1; rate = 0;
+        check(DecodeWaveSectionToPcm(wave, sizeof(wave), &pcm, &count, &rate) && pcm && count == 100,
+              "v0.8.33: FSB4 decoder trims output to the declared sample length");
+        free(pcm);
+        memcpy(sh + 32, &length, 4);
+
+        // Rejections: pre-header rate mismatch, wrong magic, two channels, bad size.
+        uint32_t wrongRate = 48000u;
+        memcpy(wave, &wrongRate, 4);
+        pcm = (short*)0x1; count = 7; rate = 7;
+        check(!DecodeWaveSectionToPcm(wave, sizeof(wave), &pcm, &count, &rate) &&
+              pcm == nullptr && count == 0 && rate == 0,
+              "v0.8.33: Wave/FSB4 decode rejects pre-header sample-rate mismatch");
+        memcpy(wave, &preRate, 4);
+        fsb[0] = 'X';
+        check(!DecodeWaveSectionToPcm(wave, sizeof(wave), &pcm, &count, &rate),
+              "v0.8.33: FSB4 decode rejects non-FSB4 magic");
+        fsb[0] = 'F';
+        uint16_t stereo = 2;
+        memcpy(sh + 62, &stereo, 2);
+        check(!DecodeWaveSectionToPcm(wave, sizeof(wave), &pcm, &count, &rate),
+              "v0.8.33: FSB4 decode rejects stereo/non-mono waves");
+        memcpy(sh + 62, &nch, 2);
+        uint32_t hugeDsz = 0x7FFFFFFFu;
+        memcpy(fsb + 12, &hugeDsz, 4);
+        check(!DecodeWaveSectionToPcm(wave, sizeof(wave), &pcm, &count, &rate),
+              "v0.8.33: FSB4 decode rejects truncated/oversized data size");
     }
 
     VirtualFree(mem, 0, MEM_RELEASE);
