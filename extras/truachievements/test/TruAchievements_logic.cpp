@@ -1,7 +1,7 @@
-// Offline logic test for TruAchievements (v0.8.33 source; covers v0.8.22-v0.8.33):
-// toast chime selection + DRM/FSB4 IMA ADPCM decode, footer prompts, font UV
-// inset, input block, Title Update text loading, Swan Diver 14/17/18 f16
-// un-gate, masked signatures, native awards.
+// Offline logic test for TruAchievements (v0.8.35 source; covers v0.8.22-v0.8.35):
+// script scans on a worker thread, custom toast WAV sound + game chime DRM/FSB4
+// decode, footer prompts, font UV inset, input block, Title Update text loading,
+// Swan Diver 14/17/18 f16 un-gate, masked signatures, native awards.
 #include "../src/TruAchievements.cpp"
 
 static int g_fail = 0, g_pass = 0;
@@ -121,6 +121,55 @@ static FakeHookDev MakeFakeHookDev(void* origEnd, void* origReset) {
 }
 static IDirect3DDevice9* HookDevPtr(const FakeHookDev& d) {
     return (IDirect3DDevice9*)d.devMem;
+}
+
+// v0.8.34 WAV builder helpers for the custom-sound tests.
+static void TestPutLe16(unsigned char* p, uint16_t v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+}
+static void TestPutLe32(unsigned char* p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+    p[2] = (unsigned char)((v >> 16) & 0xFFu);
+    p[3] = (unsigned char)((v >> 24) & 0xFFu);
+}
+static size_t BuildTestWav(unsigned char* out, size_t cap, uint16_t formatTag,
+                           uint16_t channels, uint32_t rate, uint16_t bits,
+                           bool extensible, const unsigned char* data, size_t dataLen) {
+    size_t fmtSize = extensible ? 40u : 16u;
+    size_t total = 12u + 8u + fmtSize + 8u + dataLen + (dataLen & 1u);
+    if (!out || total > cap) return 0;
+    memset(out, 0, total);
+    memcpy(out, "RIFF", 4);
+    TestPutLe32(out + 4, (uint32_t)(total - 8u));
+    memcpy(out + 8, "WAVE", 4);
+    size_t p = 12u;
+    memcpy(out + p, "fmt ", 4);
+    TestPutLe32(out + p + 4u, (uint32_t)fmtSize);
+    unsigned char* f = out + p + 8u;
+    uint16_t blockAlign = (uint16_t)(channels * (bits / 8u));
+    TestPutLe16(f, extensible ? (uint16_t)0xFFFEu : formatTag);
+    TestPutLe16(f + 2, channels);
+    TestPutLe32(f + 4, rate);
+    TestPutLe32(f + 8, rate * (uint32_t)blockAlign);
+    TestPutLe16(f + 12, blockAlign);
+    TestPutLe16(f + 14, bits);
+    if (extensible) {
+        TestPutLe16(f + 16, 22u);
+        TestPutLe16(f + 18, bits);
+        TestPutLe32(f + 20, 0u);
+        TestPutLe32(f + 24, formatTag);
+        static const unsigned char kTail[12] = {
+            0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+        };
+        memcpy(f + 28, kTail, sizeof(kTail));
+    }
+    p += 8u + fmtSize;
+    memcpy(out + p, "data", 4);
+    TestPutLe32(out + p + 4u, (uint32_t)dataLen);
+    if (dataLen) memcpy(out + p + 8u, data, dataLen);
+    return total;
 }
 
 int main(int argc, char** argv) {
@@ -269,6 +318,32 @@ int main(int argc, char** argv) {
                   strstr(sbuf, "waveOutOpen(&h, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL)") != nullptr &&
                   strstr(sbuf, "FindDrmSectionData(drm, dlen, 6, cand[i].waveId, &secLen)") != nullptr,
                   "v0.8.33: runtime toast chime (DRM wave scan + FSB4 IMA decode + WinMM waveOut) wired to toasts");
+            check(strstr(sbuf, "static char g_toastSoundFile[MAX_PATH];") != nullptr &&
+                  strstr(sbuf, "GetPrivateProfileStringA(\"Overlay\", \"ToastSoundFile\", \"\", toastSoundFileRaw") != nullptr &&
+                  strstr(sbuf, "CleanToastSoundFileSetting(toastSoundFileRaw, g_toastSoundFile, sizeof(g_toastSoundFile))") != nullptr &&
+                  strstr(sbuf, "static bool DecodeWavToPcm(") != nullptr &&
+                  strstr(sbuf, "static bool ResolveToastSoundFilePath(") != nullptr &&
+                  strstr(sbuf, "static bool LoadCustomToastSoundPcm(void)") != nullptr &&
+                  strstr(sbuf, "ActiveToastPcm") != nullptr &&
+                  strstr(sbuf, "ToastSoundFile=%s") != nullptr &&
+                  strstr(sbuf, "if (!g_toastSoundEnabled) return;") != nullptr,
+                  "v0.8.34: ToastSoundFile option, WAV decode, custom/fallback selection and mute gate present");
+            check(strstr(sbuf, "static DWORD WINAPI ScriptScanThread(LPVOID)") != nullptr &&
+                  strstr(sbuf, "SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)") != nullptr &&
+                  strstr(sbuf, "PublishScanInput(cur.obj, cur.levelName)") != nullptr &&
+                  strstr(sbuf, "CreateThread(nullptr, 0, ScriptScanThread, nullptr, 0, nullptr)") != nullptr &&
+                  strstr(sbuf, "UpdateHintTargets(cur.levelName)") == nullptr &&
+                  strstr(sbuf, "UpdateSpeedRunTargets(cur.obj, cur.levelName)") == nullptr &&
+                  strstr(sbuf, "UpdateSpeedDemonTargets(cur.obj, cur.levelName)") == nullptr &&
+                  strstr(sbuf, "UpdateSwanTargets(cur.obj, cur.levelName)") == nullptr &&
+                  strstr(sbuf, "UpdateChapterTargets(cur.obj, cur.levelName)") == nullptr &&
+                  strstr(sbuf, "UpdateHintTargets(levelName)") != nullptr &&
+                  strstr(sbuf, "UpdateSpeedRunTargets(obj, levelName)") != nullptr &&
+                  strstr(sbuf, "UpdateSpeedDemonTargets(obj, levelName)") != nullptr &&
+                  strstr(sbuf, "UpdateSwanTargets(obj, levelName)") != nullptr &&
+                  strstr(sbuf, "UpdateChapterTargets(obj, levelName)") != nullptr &&
+                  strstr(sbuf, "TruAchievements 0.8.35 init. Enabled=%ld") != nullptr,
+                  "v0.8.35: progress poller no longer blocks on script memory scans (worker thread owns scans)");
             check(strstr(sbuf, "Toast notifications on live unlocks") == nullptr &&
                   strstr(sbuf, "Earned state kept in TruAchievements.state") != nullptr &&
                   strstr(sbuf, "Treasures %lu/179") == nullptr &&
@@ -1730,6 +1805,295 @@ int main(int argc, char** argv) {
         memcpy(fsb + 12, &hugeDsz, 4);
         check(!DecodeWaveSectionToPcm(wave, sizeof(wave), &pcm, &count, &rate),
               "v0.8.33: FSB4 decode rejects truncated/oversized data size");
+    }
+
+    // ---- v0.8.34 custom toast sound: path resolution, WAV decode, selection ----
+    {
+        char rp[MAX_PATH];
+        check(ResolveToastSoundFilePath("  \"sounds\\ding.wav\"  ", "C:\\Games\\TRU", rp, sizeof(rp)) &&
+              strcmp(rp, "C:\\Games\\TRU\\sounds\\ding.wav") == 0,
+              "v0.8.34: custom path trims quotes/space and resolves relative to game folder");
+        check(ResolveToastSoundFilePath("sounds/ding.wav", "C:\\Games\\TRU\\", rp, sizeof(rp)) &&
+              strcmp(rp, "C:\\Games\\TRU\\sounds/ding.wav") == 0,
+              "v0.8.34: relative path joins without doubling a trailing folder slash");
+        check(ResolveToastSoundFilePath("D:\\Audio\\pop.wav", "C:\\Games\\TRU", rp, sizeof(rp)) &&
+              strcmp(rp, "D:\\Audio\\pop.wav") == 0,
+              "v0.8.34: absolute custom toast path is used as-is");
+        check(ResolveToastSoundFilePath("\\\\server\\share\\a.wav", "C:\\Games\\TRU", rp, sizeof(rp)) &&
+              strcmp(rp, "\\\\server\\share\\a.wav") == 0,
+              "v0.8.34: UNC custom toast path is used as-is");
+        check(!ResolveToastSoundFilePath("   \"\"  ", "C:\\Games\\TRU", rp, sizeof(rp)) && rp[0] == 0,
+              "v0.8.34: empty/blank custom toast path resolves to unset");
+        check(!ResolveToastSoundFilePath("relative.wav", "", rp, sizeof(rp)) && rp[0] == 0,
+              "v0.8.34: relative custom path without game folder is rejected");
+        check(!ResolveToastSoundFilePath("relative.wav", "C:\\Games\\TRU", rp, 8),
+              "v0.8.34: too-long resolved custom path is rejected");
+
+        const size_t kWavCap = 512u * 1024u;
+        unsigned char* wav = (unsigned char*)malloc(kWavCap);
+        check(wav != nullptr, "v0.8.34: WAV test buffer allocated");
+        if (wav) {
+            short* pcm = nullptr;
+            int frames = -1, rate = 0, ch = 0;
+            bool ok = false;
+            size_t wl = 0;
+
+            // 16-bit mono PCM, exact samples.
+            unsigned char d16[6];
+            TestPutLe16(d16, 0x1234u); TestPutLe16(d16 + 2, 0xFFFEu); TestPutLe16(d16 + 4, 0x7FFFu);
+            wl = BuildTestWav(wav, kWavCap, 1, 1, 48000, 16, false, d16, sizeof(d16));
+            pcm = nullptr; frames = -1; rate = 0; ch = 0;
+            ok = DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch);
+            check(ok && pcm && frames == 3 && rate == 48000 && ch == 1 &&
+                  pcm[0] == 0x1234 && pcm[1] == -2 && pcm[2] == 32767,
+                  "v0.8.34: 16-bit mono PCM WAV decodes to exact 16-bit PCM");
+            free(pcm);
+
+            // 8-bit unsigned stereo.
+            unsigned char d8[4] = { 0x00, 0x80, 0xFF, 0xC0 };
+            wl = BuildTestWav(wav, kWavCap, 1, 2, 22050, 8, false, d8, sizeof(d8));
+            pcm = nullptr; frames = -1; rate = 0; ch = 0;
+            ok = DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch);
+            check(ok && pcm && frames == 2 && rate == 22050 && ch == 2 &&
+                  pcm[0] == -32768 && pcm[1] == 0 && pcm[2] == 32512 && pcm[3] == 16384,
+                  "v0.8.34: 8-bit unsigned stereo PCM converted to interleaved 16-bit PCM");
+            free(pcm);
+
+            // 24-bit signed mono (including negative full-scale).
+            unsigned char d24[9] = { 0x56, 0x34, 0x12, 0x00, 0x00, 0x80, 0x00, 0x00, 0xFF };
+            wl = BuildTestWav(wav, kWavCap, 1, 1, 32000, 24, false, d24, sizeof(d24));
+            pcm = nullptr; frames = -1; rate = 0; ch = 0;
+            ok = DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch);
+            check(ok && pcm && frames == 3 && rate == 32000 && ch == 1 &&
+                  pcm[0] == 4660 && pcm[1] == -32768 && pcm[2] == -256,
+                  "v0.8.34: 24-bit signed PCM decode/sign-extension is correct");
+            free(pcm);
+
+            // 32-bit signed integer stereo.
+            unsigned char d32[16];
+            TestPutLe32(d32, 0x12345678u); TestPutLe32(d32 + 4, 0xFFFF0000u);
+            TestPutLe32(d32 + 8, 0x80000000u); TestPutLe32(d32 + 12, 0x7FFFFFFFu);
+            wl = BuildTestWav(wav, kWavCap, 1, 2, 44100, 32, false, d32, sizeof(d32));
+            pcm = nullptr; frames = -1; rate = 0; ch = 0;
+            ok = DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch);
+            check(ok && pcm && frames == 2 && rate == 44100 && ch == 2 &&
+                  pcm[0] == 4660 && pcm[1] == -1 && pcm[2] == -32768 && pcm[3] == 32767,
+                  "v0.8.34: 32-bit signed PCM stereo decodes with correct scaling");
+            free(pcm);
+
+            // 32-bit IEEE float mono including clipping, zero and NaN.
+            uint32_t fbits[7] = {
+                0x3F000000u, 0xBF000000u, 0x3F800000u, 0xBF800000u,
+                0x00000000u, 0x3E800000u, 0x7FC00000u
+            };
+            unsigned char df[28];
+            for (int i = 0; i < 7; ++i) TestPutLe32(df + (size_t)i * 4u, fbits[i]);
+            wl = BuildTestWav(wav, kWavCap, 3, 1, 48000, 32, false, df, sizeof(df));
+            pcm = nullptr; frames = -1; rate = 0; ch = 0;
+            ok = DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch);
+            check(ok && pcm && frames == 7 && rate == 48000 && ch == 1 &&
+                  pcm[0] == 16384 && pcm[1] == -16384 && pcm[2] == 32767 && pcm[3] == -32768 &&
+                  pcm[4] == 0 && pcm[5] == 8192 && pcm[6] == 0,
+                  "v0.8.34: 32-bit float WAV converts/clamps to 16-bit PCM (NaN -> silence)");
+            free(pcm);
+
+            // WAVE_FORMAT_EXTENSIBLE PCM stereo.
+            unsigned char de[8];
+            TestPutLe16(de, 100u); TestPutLe16(de + 2, (uint16_t)(-100));
+            TestPutLe16(de + 4, 200u); TestPutLe16(de + 6, (uint16_t)(-200));
+            wl = BuildTestWav(wav, kWavCap, 1, 2, 48000, 16, true, de, sizeof(de));
+            pcm = nullptr; frames = -1; rate = 0; ch = 0;
+            ok = DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch);
+            check(ok && pcm && frames == 2 && rate == 48000 && ch == 2 &&
+                  pcm[0] == 100 && pcm[1] == -100 && pcm[2] == 200 && pcm[3] == -200,
+                  "v0.8.34: WAVE_FORMAT_EXTENSIBLE PCM subformat accepted");
+            free(pcm);
+
+            // WAVE_FORMAT_EXTENSIBLE float subformat.
+            unsigned char de4[8];
+            TestPutLe32(de4, 0x3F000000u); TestPutLe32(de4 + 4, 0xBF000000u);
+            wl = BuildTestWav(wav, kWavCap, 3, 1, 48000, 32, true, de4, sizeof(de4));
+            pcm = nullptr; frames = -1; rate = 0; ch = 0;
+            ok = DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch);
+            check(ok && pcm && frames == 2 && pcm[0] == 16384 && pcm[1] == -16384,
+                  "v0.8.34: WAVE_FORMAT_EXTENSIBLE IEEE float subformat accepted");
+            free(pcm);
+
+            // Rejections: bad/truncated containers and unsupported formats.
+            wl = BuildTestWav(wav, kWavCap, 1, 1, 48000, 16, false, d16, sizeof(d16));
+            wav[0] = 'X';
+            pcm = (short*)0x1; frames = 7; rate = 7; ch = 7;
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch) &&
+                  pcm == nullptr && frames == 0 && rate == 0 && ch == 0,
+                  "v0.8.34: WAV parser rejects non-RIFF and clears outputs");
+            wav[0] = 'R';
+            check(!DecodeWavToPcm(wav, 10, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects truncated header");
+            pcm = nullptr;
+            check(!DecodeWavToPcm(wav, wl - 1u, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects truncated RIFF/chunk data");
+            uint32_t badRiff = (uint32_t)(wl + 10u);
+            TestPutLe32(wav + 4, badRiff);
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects RIFF size beyond file length");
+            wl = BuildTestWav(wav, kWavCap, 1, 1, 48000, 16, false, d16, sizeof(d16));
+            TestPutLe32(wav + 32, 4u); // fmt blockAlign mismatch
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects wrong block alignment");
+            wl = BuildTestWav(wav, kWavCap, 2, 1, 48000, 16, false, d16, sizeof(d16));
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects ADPCM/unsupported format tags");
+            wl = BuildTestWav(wav, kWavCap, 1, 3, 48000, 16, false, d16, sizeof(d16));
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects more than two channels");
+            wl = BuildTestWav(wav, kWavCap, 3, 1, 48000, 16, false, d16, sizeof(d16));
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects non-32-bit float");
+            wl = BuildTestWav(wav, kWavCap, 1, 1, 48000, 16, false, d16, 3u);
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects partial sample frames");
+            wl = BuildTestWav(wav, kWavCap, 1, 1, 48000, 16, false, d16, 0u);
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects empty data chunk");
+            // Missing fmt chunk: RIFF/WAVE + a valid data chunk only.
+            memset(wav, 0, 64);
+            memcpy(wav, "RIFF", 4); TestPutLe32(wav + 4, 40u); memcpy(wav + 8, "WAVE", 4);
+            memcpy(wav + 12, "data", 4); TestPutLe32(wav + 16, 4u);
+            TestPutLe16(wav + 20, 1u); TestPutLe16(wav + 22, 2u);
+            check(!DecodeWavToPcm(wav, 32u, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects missing fmt chunk");
+            // Extensible with a wrong subformat GUID tail.
+            wl = BuildTestWav(wav, kWavCap, 1, 1, 48000, 16, true, d16, 2u);
+            wav[12 + 8 + 28] ^= 0xFFu;
+            check(!DecodeWavToPcm(wav, wl, &pcm, &frames, &rate, &ch),
+                  "v0.8.34: WAV parser rejects wrong WAVE_FORMAT_EXTENSIBLE subformat GUID");
+            // Odd-sized JUNK chunk with pad before data is skipped.
+            {
+                unsigned char oddWav[128];
+                memset(oddWav, 0, sizeof(oddWav));
+                unsigned char d2[2]; TestPutLe16(d2, 0x1111u);
+                size_t fw = BuildTestWav(oddWav, sizeof(oddWav), 1, 1, 8000, 16, false, d2, 2u);
+                // BuildTestWav layout: 12 RIFF + 8 fmt + 16 fmt + 8 data + 2 data = 46.
+                // Insert 3-byte JUNK + pad before the data chunk (shift 10 bytes).
+                memmove(oddWav + 36 + 8 + 4, oddWav + 36, fw - 36);
+                memcpy(oddWav + 36, "JUNK", 4);
+                TestPutLe32(oddWav + 40, 3u);
+                oddWav[44] = 0xAAu; oddWav[45] = 0xBBu; oddWav[46] = 0xCCu; oddWav[47] = 0u;
+                size_t fw2 = fw + 12u;
+                TestPutLe32(oddWav + 4, (uint32_t)(fw2 - 8u));
+                pcm = nullptr; frames = 0; rate = 0; ch = 0;
+                check(DecodeWavToPcm(oddWav, fw2, &pcm, &frames, &rate, &ch) &&
+                      pcm && frames == 1 && pcm[0] == 0x1111,
+                      "v0.8.34: WAV parser skips odd-sized JUNK chunk with RIFF pad byte");
+                free(pcm);
+            }
+            // Duration bound: 8 kHz 8-bit mono, exactly 30 s accepted, 30 s + 1 frame rejected.
+            {
+                unsigned char* big = (unsigned char*)calloc(1, 250000u);
+                if (big) {
+                    size_t frames30 = 8000u * 30u;
+                    size_t w30 = BuildTestWav(wav, kWavCap, 1, 1, 8000, 8, false, big, frames30);
+                    pcm = nullptr; frames = 0; rate = 0; ch = 0;
+                    ok = DecodeWavToPcm(wav, w30, &pcm, &frames, &rate, &ch);
+                    check(ok && pcm && frames == (int)frames30 && rate == 8000 && ch == 1,
+                          "v0.8.34: 30 s WAV accepted at the duration limit");
+                    free(pcm);
+                    size_t w31 = BuildTestWav(wav, kWavCap, 1, 1, 8000, 8, false, big, frames30 + 1u);
+                    pcm = nullptr; frames = 0; rate = 0; ch = 0;
+                    check(!DecodeWavToPcm(wav, w31, &pcm, &frames, &rate, &ch),
+                          "v0.8.34: WAV longer than 30 s rejected");
+                    free(big);
+                }
+            }
+
+            // File load/caching/selection using a temp file in a temp game folder.
+            char prevLog[MAX_PATH], prevSetting[MAX_PATH];
+            strcpy_s(prevLog, sizeof(prevLog), g_logPath);
+            strcpy_s(prevSetting, sizeof(prevSetting), g_toastSoundFile);
+            char tmpDir[MAX_PATH] = {0};
+            if (GetTempPathA(MAX_PATH, tmpDir) > 0) {
+                char tag[64];
+                sprintf_s(tag, sizeof(tag), "truach_v0834_%lu", (unsigned long)GetCurrentProcessId());
+                char wavRel[64];
+                sprintf_s(wavRel, sizeof(wavRel), "%s.wav", tag);
+                char wavAbs[MAX_PATH], logAbs[MAX_PATH];
+                sprintf_s(wavAbs, sizeof(wavAbs), "%s%s", tmpDir, wavRel);
+                sprintf_s(logAbs, sizeof(logAbs), "%s%s.log", tmpDir, tag);
+                unsigned char dsmall[4];
+                TestPutLe16(dsmall, 0x0100u); TestPutLe16(dsmall + 2, 0xFF00u);
+                size_t swl = BuildTestWav(wav, kWavCap, 1, 1, 44100, 16, false, dsmall, sizeof(dsmall));
+                FILE* wf = nullptr;
+                bool wrote = swl > 0 && fopen_s(&wf, wavAbs, "wb") == 0 && wf &&
+                    fwrite(wav, 1, swl, wf) == swl;
+                if (wf) fclose(wf);
+                size_t blen = 0;
+                unsigned char* bsmall = ReadWholeFileBounded(wavAbs, swl - 1u, &blen);
+                check(bsmall == nullptr && blen == 0,
+                      "v0.8.34: bounded file reader rejects a file over the cap");
+                free(bsmall);
+                unsigned char* bok = ReadWholeFileBounded(wavAbs, swl, &blen);
+                check(bok != nullptr && blen == swl,
+                      "v0.8.34: bounded file reader accepts a file at the cap");
+                free(bok);
+                strcpy_s(g_logPath, sizeof(g_logPath), logAbs);
+                CleanToastSoundFileSetting(wavRel, g_toastSoundFile, sizeof(g_toastSoundFile));
+                g_customToastPcm.samples = nullptr; g_customToastPcm.count = 0;
+                g_customToastPcm.rate = 0; g_customToastPcm.channels = 0;
+                InterlockedExchange(&g_customToastState, 0);
+                g_toastPcmState[0] = g_toastPcmState[1] = 0;
+                bool loaded = wrote && LoadCustomToastSoundPcm();
+                check(loaded && g_customToastPcm.samples && g_customToastPcm.count == 2 &&
+                      g_customToastPcm.rate == 44100 && g_customToastPcm.channels == 1 &&
+                      g_customToastPcm.samples[0] == 256 && g_customToastPcm.samples[1] == -256,
+                      "v0.8.34: custom WAV loader reads a relative file from the game folder");
+                InterlockedExchange(&g_customToastState, loaded ? 1 : 0);
+                check(ActiveToastPcm(0) == &g_customToastPcm && ActiveToastPcm(1) == &g_customToastPcm,
+                      "v0.8.34: loaded custom sound overrides both base/DLC1 and DLC2 toast kinds");
+                InterlockedExchange(&g_customToastState, -1);
+                check(ActiveToastPcm(0) == &g_toastPcm[0] && ActiveToastPcm(1) == &g_toastPcm[1],
+                      "v0.8.34: failed/absent custom sound falls back to the game chime kind");
+                free(g_customToastPcm.samples);
+                g_customToastPcm.samples = nullptr; g_customToastPcm.count = 0;
+                g_customToastPcm.rate = 0; g_customToastPcm.channels = 0;
+                DeleteFileA(wavAbs);
+                DeleteFileA(logAbs);
+            }
+            strcpy_s(g_logPath, sizeof(g_logPath), prevLog);
+            strcpy_s(g_toastSoundFile, sizeof(g_toastSoundFile), prevSetting);
+            InterlockedExchange(&g_customToastState, 0);
+            g_toastPcmState[0] = g_toastPcmState[1] = 0;
+            free(wav);
+        }
+    }
+
+    // ---- v0.8.35 script scan worker handoff ----
+    {
+        DWORD o = 0;
+        char ln[64] = "x";
+        check(!GetScanInput(&o, ln, sizeof(ln)),
+              "v0.8.35: scan input unavailable before the lock is initialized");
+        InitializeCriticalSection(&g_scanInputLock);
+        g_scanInputLockInit = true;
+        g_scanInputObj = 0;
+        g_scanInputLevel[0] = 0;
+        g_scanInputValid = false;
+        check(!GetScanInput(&o, ln, sizeof(ln)) && ln[0] == 0,
+              "v0.8.35: scan input invalid before the first snapshot");
+        PublishScanInput(0x1234u, "l3_main_bedroom");
+        check(GetScanInput(&o, ln, sizeof(ln)) && o == 0x1234u &&
+              strcmp(ln, "l3_main_bedroom") == 0,
+              "v0.8.35: scan worker receives latest progress object and level name");
+        PublishScanInput(0x5678u, "");
+        check(GetScanInput(&o, ln, sizeof(ln)) && o == 0x5678u && ln[0] == 0,
+              "v0.8.35: scan worker accepts an empty level name (menu/loading)");
+        check(!GetScanInput(nullptr, ln, sizeof(ln)) &&
+              !GetScanInput(&o, nullptr, sizeof(ln)) &&
+              !GetScanInput(&o, ln, 0),
+              "v0.8.35: scan input getter rejects null/zero buffers");
+        g_scanInputLockInit = false;
+        g_scanInputValid = false;
+        g_scanInputObj = 0;
+        g_scanInputLevel[0] = 0;
     }
 
     VirtualFree(mem, 0, MEM_RELEASE);

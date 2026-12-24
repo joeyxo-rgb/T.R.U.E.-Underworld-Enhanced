@@ -1,4 +1,4 @@
-// TruAchievements 0.8.33 - Local achievement parity for TRU PC (Steam 1.1, x86).
+// TruAchievements 0.8.35 - Local achievement parity for TRU PC (Steam 1.1, x86).
 //
 //
 //
@@ -7,6 +7,29 @@
 //
 //
 //
+//
+// 0.8.35 (script scans off the progress poller thread):
+//   - The 250 ms read-only progress poller no longer runs the whole-process
+//     in-memory script scans (chapter/speedrun/speed-demon/Swan/hint signature
+//     search) inline.  A scan could hold the poller for tens of seconds, so a
+//     treasure/relic pickup was detected only after the scan finished and the
+//     counter/threshold achievements popped late.
+//   - Those scans now run on a separate below-normal-priority worker thread fed
+//     with the latest snapshot's progress object and level name; the poller
+//     thread only takes snapshots every 250 ms and announces changes.
+//
+// 0.8.34 (custom toast sound from the player's own WAV file):
+//   - Optional [Overlay] ToastSoundFile=... plays the player's own WAV file
+//     for every live unlock toast instead of the game's chime. Empty (default)
+//     keeps the 0.8.33 game-audio chime. Relative paths resolve from the game
+//     folder (where the ASI lives), absolute paths are used as is; one file
+//     covers all unlocks and is read once when the first sound plays.
+//   - Supported WAV: PCM 8/16/24/32-bit integer or 32-bit IEEE float, mono or
+//     stereo, 8-192 kHz, up to 30 s and 32 MB, plain or WAVE_FORMAT_EXTENSIBLE.
+//     Converted in-process to 16-bit PCM and played through the existing WinMM
+//     waveOut worker (channels are kept, no resampling). Missing/invalid files
+//     log an error and fall back to the game chime; ToastSound=0 still mutes all
+//     toast sound. Nothing is bundled: the file comes from the player's disk.
 //
 // 0.8.33 (unlock toast chime from the player's own game audio):
 //   - Live unlock toasts play a short chime decoded at runtime from the
@@ -1013,6 +1036,7 @@ static bool g_uiIconsReady = false;
 static int g_uiIconCount = 0;
 static char g_xboxTuPath[MAX_PATH];
 static char g_iconDir[MAX_PATH];
+static char g_toastSoundFile[MAX_PATH];
 static volatile LONG g_uiIconsLoading = 0;
 static void ReleaseAchievementIcons();
 static bool LoadAchievementIcons(IDirect3DDevice9* dev);
@@ -1516,13 +1540,16 @@ static void InitOverlayForDevice(IDirect3DDevice9* dev) {
 }
 
 // ---- runtime load of the TRU menu font from the player's own generalbank.drm ----
-static unsigned char* ReadWholeFile(const char* path, size_t* outLen) {
+static unsigned char* ReadWholeFileBounded(const char* path, size_t maxBytes, size_t* outLen) {
     *outLen = 0;
     FILE* f = nullptr;
     if (fopen_s(&f, path, "rb") != 0 || !f) return nullptr;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return nullptr; }
     long sz = ftell(f);
-    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return nullptr; }
+    if (sz <= 0 || (maxBytes != 0 && (size_t)sz > maxBytes) || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return nullptr;
+    }
     unsigned char* buf = (unsigned char*)malloc((size_t)sz);
     if (!buf) { fclose(f); return nullptr; }
     size_t rd = fread(buf, 1, (size_t)sz, f);
@@ -1530,6 +1557,10 @@ static unsigned char* ReadWholeFile(const char* path, size_t* outLen) {
     if (rd != (size_t)sz) { free(buf); return nullptr; }
     *outLen = (size_t)sz;
     return buf;
+}
+
+static unsigned char* ReadWholeFile(const char* path, size_t* outLen) {
+    return ReadWholeFileBounded(path, 0, outLen);
 }
 
 static bool AppendBytes(unsigned char*& out, size_t& used, size_t& cap, const void* data, size_t len) {
@@ -1579,15 +1610,69 @@ static unsigned char* CdrmDecodeToMemory(const unsigned char* d, size_t len, siz
     return out;
 }
 
-// ---- unlock toast chime: runtime decode from the player's own DRMs ----
-// Nothing from the game's audio is embedded. The wave section is read from
-// mods\dlc2_checkpoint.drm (or generalbank.drm as fallback) at runtime, decoded
-// from mono FMOD IMA ADPCM FSB4 into 16-bit PCM and played through WinMM.
+// ---- unlock toast chime: runtime decode from the player's own DRMs or WAV ----
+// Nothing from the game's audio or any user sound file is embedded. The default
+// chime is read from mods\dlc2_checkpoint.drm (or generalbank.drm as fallback)
+// at runtime, decoded from mono FMOD IMA ADPCM FSB4 into 16-bit PCM. An optional
+// [Overlay] ToastSoundFile= WAV (the player's own file) replaces it for all
+// unlocks when present and valid. Both routes play through WinMM waveOut.
 struct ToastPcm {
     short* samples;
-    int count;
+    int count;      // sample frames (per channel)
     int rate;
+    int channels;
 };
+
+static bool IsToastSoundPathAbsolute(const char* path) {
+    if (!path || !path[0]) return false;
+    if (path[0] == '\\' || path[0] == '/') return true;
+    if (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+        path[1] == ':') return true;
+    return false;
+}
+
+static void CleanToastSoundFileSetting(const char* in, char* out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!in) return;
+    const char* s = in;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    const char* e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) --e;
+    if (e - s >= 2 && s[0] == '"' && e[-1] == '"') {
+        ++s;
+        --e;
+        while (s < e && (*s == ' ' || *s == '\t')) ++s;
+        while (e > s && (e[-1] == ' ' || e[-1] == '\t')) --e;
+    }
+    size_t n = (size_t)(e - s);
+    if (n >= cap) n = cap - 1;
+    if (n) memcpy(out, s, n);
+    out[n] = 0;
+}
+
+static bool ResolveToastSoundFilePath(const char* configured, const char* gameDir,
+                                      char* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    char cleaned[MAX_PATH];
+    CleanToastSoundFileSetting(configured, cleaned, sizeof(cleaned));
+    if (!cleaned[0]) return false;
+    if (IsToastSoundPathAbsolute(cleaned)) {
+        if (strlen(cleaned) >= cap) return false;
+        strcpy_s(out, cap, cleaned);
+        return true;
+    }
+    if (!gameDir || !gameDir[0]) return false;
+    size_t gl = strlen(gameDir);
+    size_t pl = strlen(cleaned);
+    if (gl + 1u + pl + 1u > cap) return false;
+    if (gameDir[gl - 1] == '\\' || gameDir[gl - 1] == '/')
+        sprintf_s(out, cap, "%s%s", gameDir, cleaned);
+    else
+        sprintf_s(out, cap, "%s\\%s", gameDir, cleaned);
+    return true;
+}
 struct ToastSoundSource {
     const char* fileName;
     uint32_t waveId;
@@ -1732,23 +1817,203 @@ static bool DecodeWaveSectionToPcm(const unsigned char* sec, size_t secLen,
     return true;
 }
 
-static ToastPcm g_toastPcm[2] = { { nullptr, 0, 0 }, { nullptr, 0, 0 } };
+static const unsigned int kToastSoundMaxFileBytes = 32u * 1024u * 1024u;
+static const unsigned int kToastSoundMaxSeconds = 30u;
+
+struct WavFormatInfo {
+    uint16_t channels;
+    uint32_t rate;
+    uint16_t blockAlign;
+    uint16_t bits;
+    bool isFloat;
+};
+
+static uint16_t ReadLe16(const unsigned char* p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t ReadLe32(const unsigned char* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool ParseWavFormat(const unsigned char* p, size_t size, WavFormatInfo* out) {
+    if (!p || size < 16u || !out) return false;
+    memset(out, 0, sizeof(*out));
+    uint16_t tag = ReadLe16(p);
+    uint16_t channels = ReadLe16(p + 2u);
+    uint32_t rate = ReadLe32(p + 4u);
+    uint16_t align = ReadLe16(p + 12u);
+    uint16_t bits = ReadLe16(p + 14u);
+    bool isFloat = false;
+    if (tag == 1u) {
+        isFloat = false;
+    } else if (tag == 3u) {
+        isFloat = true;
+    } else if (tag == 0xFFFEu) {
+        if (size < 40u) return false;
+        uint16_t cb = ReadLe16(p + 16u);
+        if (cb < 22u || size < 18u + (size_t)cb) return false;
+        uint32_t subTag = ReadLe32(p + 24u);
+        static const unsigned char kSubformatTail[12] = {
+            0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+        };
+        if (memcmp(p + 28u, kSubformatTail, sizeof(kSubformatTail)) != 0) return false;
+        if (subTag == 1u) isFloat = false;
+        else if (subTag == 3u) isFloat = true;
+        else return false;
+    } else {
+        return false;
+    }
+    if (channels < 1u || channels > 2u) return false;
+    if (rate < 8000u || rate > 192000u) return false;
+    if (isFloat) {
+        if (bits != 32u) return false;
+    } else {
+        if (!(bits == 8u || bits == 16u || bits == 24u || bits == 32u)) return false;
+    }
+    uint16_t expectAlign = (uint16_t)(channels * (bits / 8u));
+    if (align != expectAlign) return false;
+    out->channels = channels;
+    out->rate = rate;
+    out->blockAlign = align;
+    out->bits = bits;
+    out->isFloat = isFloat;
+    return true;
+}
+
+static bool DecodeWavToPcm(const unsigned char* data, size_t len,
+                           short** outSamples, int* outFrames, int* outRate, int* outChannels) {
+    if (outSamples) *outSamples = nullptr;
+    if (outFrames) *outFrames = 0;
+    if (outRate) *outRate = 0;
+    if (outChannels) *outChannels = 0;
+    if (!data || len < 12u) return false;
+    if (memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8u, "WAVE", 4) != 0) return false;
+    uint32_t riffSize = ReadLe32(data + 4u);
+    if (riffSize < 4u) return false;
+    if ((uint64_t)riffSize + 8ULL > (uint64_t)len) return false;
+    size_t limit = (size_t)riffSize + 8u;
+    WavFormatInfo fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    bool haveFmt = false, haveData = false;
+    size_t dataOff = 0, dataLen = 0;
+    size_t pos = 12u;
+    while (limit - pos >= 8u) {
+        const unsigned char* cid = data + pos;
+        uint32_t csz = ReadLe32(data + pos + 4u);
+        size_t body = pos + 8u;
+        if ((uint64_t)csz > (uint64_t)(limit - body)) return false;
+        if (memcmp(cid, "fmt ", 4) == 0) {
+            if (!ParseWavFormat(data + body, (size_t)csz, &fmt)) return false;
+            haveFmt = true;
+        } else if (memcmp(cid, "data", 4) == 0) {
+            if (!haveData) {
+                dataOff = body;
+                dataLen = (size_t)csz;
+                haveData = true;
+            }
+        }
+        size_t next = body + (size_t)csz;
+        if ((csz & 1u) != 0u && next < limit) ++next;
+        pos = next;
+    }
+    if (!haveFmt || !haveData || dataLen == 0) return false;
+    size_t bytesPerSample = (size_t)fmt.bits / 8u;
+    size_t align = (size_t)fmt.channels * bytesPerSample;
+    if (align == 0 || (dataLen % align) != 0) return false;
+    size_t frames = dataLen / align;
+    if (frames == 0) return false;
+    if ((uint64_t)frames > (uint64_t)fmt.rate * (uint64_t)kToastSoundMaxSeconds) return false;
+    if (frames > 0x7FFFFFFFu) return false;
+    if (frames > ((size_t)-1) / ((size_t)fmt.channels * sizeof(short))) return false;
+    size_t total = frames * (size_t)fmt.channels;
+    short* pcm = (short*)malloc(total * sizeof(short));
+    if (!pcm) return false;
+    const unsigned char* src = data + dataOff;
+    size_t si = 0, oi = 0;
+    if (!fmt.isFloat) {
+        if (fmt.bits == 8u) {
+            for (size_t i = 0; i < total; ++i)
+                pcm[oi++] = (short)(((int)src[i] - 128) * 256);
+        } else if (fmt.bits == 16u) {
+            for (; si + 2u <= dataLen; si += 2u)
+                pcm[oi++] = (short)(int16_t)ReadLe16(src + si);
+        } else if (fmt.bits == 24u) {
+            for (; si + 3u <= dataLen; si += 3u) {
+                int32_t v = (int32_t)((uint32_t)src[si] |
+                                      ((uint32_t)src[si + 1u] << 8) |
+                                      ((uint32_t)src[si + 2u] << 16));
+                if (v & 0x800000) v -= 0x1000000;
+                pcm[oi++] = (short)(v >> 8);
+            }
+        } else {
+            for (; si + 4u <= dataLen; si += 4u) {
+                int32_t v = (int32_t)ReadLe32(src + si);
+                pcm[oi++] = (short)(v >> 16);
+            }
+        }
+    } else {
+        for (; si + 4u <= dataLen; si += 4u) {
+            uint32_t u = ReadLe32(src + si);
+            float f = 0.0f;
+            memcpy(&f, &u, sizeof(f));
+            int s;
+            if (f != f) s = 0;
+            else if (f >= 1.0f) s = 32767;
+            else if (f <= -1.0f) s = -32768;
+            else {
+                float x = f * 32768.0f;
+                s = (int)(x >= 0.0f ? x + 0.5f : x - 0.5f);
+                if (s > 32767) s = 32767;
+                else if (s < -32768) s = -32768;
+            }
+            pcm[oi++] = (short)s;
+        }
+    }
+    if (oi != total) { free(pcm); return false; }
+    if (outSamples) *outSamples = pcm; else free(pcm);
+    if (outFrames) *outFrames = (int)frames;
+    if (outRate) *outRate = (int)fmt.rate;
+    if (outChannels) *outChannels = (int)fmt.channels;
+    return true;
+}
+
+static ToastPcm g_toastPcm[2] = { { nullptr, 0, 0, 1 }, { nullptr, 0, 0, 1 } };
 static int g_toastPcmState[2] = { 0, 0 }; // 0 = not tried, 1 = ready, -1 = unavailable
+static ToastPcm g_customToastPcm = { nullptr, 0, 0, 0 };
+static volatile LONG g_customToastState = 0; // 0 = not tried, 1 = ready, -1 = unavailable
 static CRITICAL_SECTION g_toastSoundLock;
 static bool g_toastSoundLockInit = false;
 static volatile LONG g_toastAudioFailLogged = 0;
+static volatile LONG g_customToastFallbackLogged = 0;
 
-static bool LoadToastSoundPcm(int kind) {
-    if (kind < 0 || kind > 1) return false;
+static bool GetToastGameDir(char* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = 0;
+    if (!g_logPath[0]) return false;
     char dir[MAX_PATH];
     strcpy_s(dir, sizeof(dir), g_logPath);
     char* slash = strrchr(dir, '\\');
     if (!slash) slash = strrchr(dir, '/');
-    if (!slash) {
+    if (!slash) return false;
+    *slash = 0;
+    if (!dir[0] || strlen(dir) >= cap) return false;
+    strcpy_s(out, cap, dir);
+    return true;
+}
+
+static int ToastDurationMs(int frames, int rate) {
+    if (frames <= 0 || rate <= 0) return 0;
+    return (int)((ULONGLONG)frames * 1000ULL / (ULONGLONG)rate);
+}
+
+static bool LoadToastSoundPcm(int kind) {
+    if (kind < 0 || kind > 1) return false;
+    char dir[MAX_PATH];
+    if (!GetToastGameDir(dir, sizeof(dir))) {
         Log("toast sound: cannot derive game folder from log path");
         return false;
     }
-    *slash = 0;
     ToastSoundSource cand[4];
     int nc = ToastSoundCandidates(kind, cand, 4);
     for (int i = 0; i < nc; ++i) {
@@ -1787,38 +2052,94 @@ static bool LoadToastSoundPcm(int kind) {
         g_toastPcm[kind].samples = pcm;
         g_toastPcm[kind].count = count;
         g_toastPcm[kind].rate = rate;
+        g_toastPcm[kind].channels = 1;
         Log("toast sound: wave %u loaded from mods\\%s (samples=%d, rate=%d, %d ms)",
-            (unsigned)cand[i].waveId, cand[i].fileName, count, rate,
-            rate > 0 ? (count * 1000 / rate) : 0);
+            (unsigned)cand[i].waveId, cand[i].fileName, count, rate, ToastDurationMs(count, rate));
         return true;
     }
     Log("toast sound: no usable wave for kind %d; unlock toasts stay silent", kind);
     return false;
 }
 
+static bool LoadCustomToastSoundPcm(void) {
+    if (!g_toastSoundFile[0]) return false;
+    char dir[MAX_PATH];
+    if (!GetToastGameDir(dir, sizeof(dir))) {
+        Log("toast sound: cannot derive game folder from log path");
+        return false;
+    }
+    char path[MAX_PATH];
+    if (!ResolveToastSoundFilePath(g_toastSoundFile, dir, path, sizeof(path))) {
+        Log("toast sound: custom file path is invalid or too long: %s", g_toastSoundFile);
+        return false;
+    }
+    size_t flen = 0;
+    unsigned char* file = ReadWholeFileBounded(path, kToastSoundMaxFileBytes, &flen);
+    if (!file) {
+        Log("toast sound: cannot read custom file %s (missing, empty or over %u MB)", path,
+            (unsigned)(kToastSoundMaxFileBytes / (1024u * 1024u)));
+        return false;
+    }
+    short* pcm = nullptr;
+    int frames = 0, rate = 0, channels = 0;
+    bool ok = DecodeWavToPcm(file, flen, &pcm, &frames, &rate, &channels);
+    free(file);
+    if (!ok || !pcm || frames <= 0 || rate <= 0 || channels < 1 || channels > 2) {
+        free(pcm);
+        Log("toast sound: custom file %s is not a supported WAV (PCM 8/16/24/32-bit or 32-bit float, mono/stereo, max %u s)",
+            path, (unsigned)kToastSoundMaxSeconds);
+        return false;
+    }
+    g_customToastPcm.samples = pcm;
+    g_customToastPcm.count = frames;
+    g_customToastPcm.rate = rate;
+    g_customToastPcm.channels = channels;
+    Log("toast sound: custom file loaded from %s (rate=%d, channels=%d, frames=%d, %d ms)",
+        path, rate, channels, frames, ToastDurationMs(frames, rate));
+    return true;
+}
+
 static void EnsureToastSoundLoaded(int kind) {
     if (kind < 0 || kind > 1) return;
-    if (g_toastPcmState[kind] != 0) return;
+    if (g_toastSoundFile[0]) {
+        if (g_customToastState == 1) return;
+        if (g_customToastState == -1 && g_toastPcmState[kind] != 0) return;
+    } else if (g_toastPcmState[kind] != 0) {
+        return;
+    }
     if (g_toastSoundLockInit) EnterCriticalSection(&g_toastSoundLock);
-    if (g_toastPcmState[kind] == 0) {
+    if (g_toastSoundFile[0] && g_customToastState == 0) {
+        bool ok = LoadCustomToastSoundPcm();
+        InterlockedExchange(&g_customToastState, ok ? 1 : -1);
+        if (!ok && InterlockedExchange(&g_customToastFallbackLogged, 1) == 0)
+            Log("toast sound: custom sound unavailable; falling back to game chime");
+    }
+    bool customReady = g_toastSoundFile[0] && g_customToastState == 1;
+    if (!customReady && g_toastPcmState[kind] == 0) {
         g_toastPcmState[kind] = LoadToastSoundPcm(kind) ? 1 : -1;
     }
     if (g_toastSoundLockInit) LeaveCriticalSection(&g_toastSoundLock);
 }
 
+static ToastPcm* ActiveToastPcm(int kind) {
+    if (g_toastSoundFile[0] && g_customToastState == 1) return &g_customToastPcm;
+    return &g_toastPcm[kind & 1];
+}
+
 static DWORD WINAPI ToastSoundThread(LPVOID param) {
     int kind = (int)(intptr_t)param;
     EnsureToastSoundLoaded(kind);
-    ToastPcm* p = &g_toastPcm[kind & 1];
+    ToastPcm* p = ActiveToastPcm(kind);
     if (!p->samples || p->count <= 0 || p->rate <= 0) return 0;
+    int channels = (p->channels == 1 || p->channels == 2) ? p->channels : 1;
     WAVEFORMATEX wfx;
     ZeroMemory(&wfx, sizeof(wfx));
     wfx.wFormatTag = WAVE_FORMAT_PCM;
-    wfx.nChannels = 1;
+    wfx.nChannels = (WORD)channels;
     wfx.nSamplesPerSec = (DWORD)p->rate;
     wfx.wBitsPerSample = 16;
-    wfx.nBlockAlign = 2;
-    wfx.nAvgBytesPerSec = (DWORD)(p->rate * 2);
+    wfx.nBlockAlign = (WORD)(channels * 2);
+    wfx.nAvgBytesPerSec = (DWORD)((uint64_t)p->rate * (uint64_t)channels * 2ULL);
     HWAVEOUT h = nullptr;
     MMRESULT mr = waveOutOpen(&h, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
     if (mr != MMSYSERR_NOERROR || !h) {
@@ -1829,12 +2150,12 @@ static DWORD WINAPI ToastSoundThread(LPVOID param) {
     WAVEHDR hdr;
     ZeroMemory(&hdr, sizeof(hdr));
     hdr.lpData = (LPSTR)p->samples;
-    hdr.dwBufferLength = (DWORD)((size_t)p->count * sizeof(short));
+    hdr.dwBufferLength = (DWORD)((size_t)p->count * (size_t)channels * sizeof(short));
     mr = waveOutPrepareHeader(h, &hdr, sizeof(hdr));
     if (mr == MMSYSERR_NOERROR) {
         mr = waveOutWrite(h, &hdr, sizeof(hdr));
         if (mr == MMSYSERR_NOERROR) {
-            DWORD durMs = (DWORD)((ULONGLONG)p->count * 1000ULL / (ULONGLONG)p->rate);
+            DWORD durMs = (DWORD)ToastDurationMs(p->count, p->rate);
             ULONGLONG start = GetTickCount64();
             while ((hdr.dwFlags & WHDR_DONE) == 0 && GetTickCount64() - start < (ULONGLONG)durMs + 2000ULL)
                 Sleep(20);
@@ -6214,6 +6535,56 @@ static void OnProgressChange(const ProgressSnap& prev, const ProgressSnap& cur) 
     LogState("poller-state", cur);
 }
 
+// ==================== SCRIPT SCAN WORKER (v0.8.35) ====================
+// Whole-process memory scans are slow (tens of seconds once a level has loaded),
+// so they must not run on the progress poller thread.  The poller publishes the
+// latest snapshot's object/level under a lock; this thread runs the scans at
+// the same cadence as before.
+static CRITICAL_SECTION g_scanInputLock;
+static bool g_scanInputLockInit = false;
+static DWORD g_scanInputObj = 0;
+static char g_scanInputLevel[64] = {0};
+static bool g_scanInputValid = false;
+
+static void PublishScanInput(DWORD obj, const char* levelName) {
+    if (!g_scanInputLockInit) return;
+    EnterCriticalSection(&g_scanInputLock);
+    g_scanInputObj = obj;
+    if (!levelName) levelName = "";
+    strcpy_s(g_scanInputLevel, sizeof(g_scanInputLevel), levelName);
+    g_scanInputValid = true;
+    LeaveCriticalSection(&g_scanInputLock);
+}
+
+static bool GetScanInput(DWORD* obj, char* levelName, size_t cap) {
+    if (!g_scanInputLockInit || !obj || !levelName || cap == 0) return false;
+    EnterCriticalSection(&g_scanInputLock);
+    bool valid = g_scanInputValid;
+    if (valid) {
+        *obj = g_scanInputObj;
+        strcpy_s(levelName, cap, g_scanInputLevel);
+    } else {
+        levelName[0] = 0;
+    }
+    LeaveCriticalSection(&g_scanInputLock);
+    return valid;
+}
+
+static DWORD WINAPI ScriptScanThread(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        Sleep(250);
+        DWORD obj = 0;
+        char levelName[64] = {0};
+        if (!GetScanInput(&obj, levelName, sizeof(levelName))) continue;
+        UpdateHintTargets(levelName);
+        UpdateSpeedRunTargets(obj, levelName);
+        UpdateSpeedDemonTargets(obj, levelName);
+        UpdateSwanTargets(obj, levelName);
+        UpdateChapterTargets(obj, levelName);
+    }
+}
+
 // ==================== INIT THREAD ====================
 static void LogSupportSummary() {
     Log("state-detected achievements: treasures 4/5/9/10 (cell kind1,type0), "
@@ -6256,7 +6627,7 @@ DWORD WINAPI InitThread(LPVOID) {
     if (dot) strcpy(dot, ".ini"); else strcat(g_iniPath, ".ini");
 
     g_enabled = ReadIniBool("Achievements", "Enabled", false) ? 1 : 0;
-    Log("TruAchievements 0.8.33 init. Enabled=%ld", (long)g_enabled);
+    Log("TruAchievements 0.8.35 init. Enabled=%ld", (long)g_enabled);
     if (!g_enabled) { Log("disabled in ini"); return 0; }
 
     InitializeCriticalSection(&g_stateLock);
@@ -6267,6 +6638,8 @@ DWORD WINAPI InitThread(LPVOID) {
     g_toastSoundLockInit = true;
     InitializeCriticalSection(&g_vtLock);
     g_vtLockInit = true;
+    InitializeCriticalSection(&g_scanInputLock);
+    g_scanInputLockInit = true;
     BuildStatePath();
     g_persistEnabled = ReadIniBool("Achievements", "Persist", true);
     g_overlayEnabled = ReadIniBool("Overlay", "Enabled", true);
@@ -6284,8 +6657,13 @@ DWORD WINAPI InitThread(LPVOID) {
     if (g_overlayToggleVk < 1 || g_overlayToggleVk > 0xFE) g_overlayToggleVk = VK_F1;
     GetPrivateProfileStringA("Overlay", "XboxTU", "", g_xboxTuPath, (DWORD)sizeof(g_xboxTuPath), g_iniPath);
     GetPrivateProfileStringA("Overlay", "IconDir", "", g_iconDir, (DWORD)sizeof(g_iconDir), g_iniPath);
-    Log("overlay config: Enabled=%d Toast=%d ToastSound=%d ToastMs=%d ToggleKey=0x%02X PadCombo=%d StartOpen=%d Persist=%d XboxTU=%s IconDir=%s state=%s",
-        g_overlayEnabled ? 1 : 0, g_toastEnabled ? 1 : 0, g_toastSoundEnabled ? 1 : 0, g_toastMs, g_overlayToggleVk, g_padComboEnabled ? 1 : 0,
+    char toastSoundFileRaw[MAX_PATH] = {0};
+    GetPrivateProfileStringA("Overlay", "ToastSoundFile", "", toastSoundFileRaw,
+                             (DWORD)sizeof(toastSoundFileRaw), g_iniPath);
+    CleanToastSoundFileSetting(toastSoundFileRaw, g_toastSoundFile, sizeof(g_toastSoundFile));
+    Log("overlay config: Enabled=%d Toast=%d ToastSound=%d ToastSoundFile=%s ToastMs=%d ToggleKey=0x%02X PadCombo=%d StartOpen=%d Persist=%d XboxTU=%s IconDir=%s state=%s",
+        g_overlayEnabled ? 1 : 0, g_toastEnabled ? 1 : 0, g_toastSoundEnabled ? 1 : 0,
+        g_toastSoundFile[0] ? g_toastSoundFile : "(game chime)", g_toastMs, g_overlayToggleVk, g_padComboEnabled ? 1 : 0,
         g_overlayStartOpen ? 1 : 0, g_persistEnabled ? 1 : 0,
         g_xboxTuPath[0] ? g_xboxTuPath : "(auto)", g_iconDir[0] ? g_iconDir : "(auto)", g_statePath);
     LoadRuntimeAchievementMetadata();
@@ -6383,7 +6761,10 @@ DWORD WINAPI InitThread(LPVOID) {
         Log("poller disabled in ini");
         return 0;
     }
-    Log("poller: starting (250 ms, read-only)");
+    Log("poller: starting (250 ms, read-only); script scans on worker thread");
+    HANDLE scanThread = CreateThread(nullptr, 0, ScriptScanThread, nullptr, 0, nullptr);
+    if (scanThread) CloseHandle(scanThread);
+    else Log("WARNING: script scan thread not created (in-memory script scans disabled)");
     ProgressSnap prev;
     memset(&prev, 0, sizeof(prev));
     bool havePrev = false;
@@ -6391,11 +6772,7 @@ DWORD WINAPI InitThread(LPVOID) {
         Sleep(250);
         ProgressSnap cur;
         if (!TakeSnapshot(cur)) continue;
-        UpdateHintTargets(cur.levelName);
-        UpdateSpeedRunTargets(cur.obj, cur.levelName);
-        UpdateSpeedDemonTargets(cur.obj, cur.levelName);
-        UpdateSwanTargets(cur.obj, cur.levelName);
-        UpdateChapterTargets(cur.obj, cur.levelName);
+        PublishScanInput(cur.obj, cur.levelName);
         if (!havePrev) {
             Log("poller: baseline obj=%#lx", (unsigned long)cur.obj);
             LogState("poller-baseline", cur);
